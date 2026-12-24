@@ -462,7 +462,7 @@ struct Canvas : Component, private Timer {
         skinNo = jlimit(0, 2, file("PCASkin.txt").loadFileAsString().getIntValue());
         loadMap(false); loadMap(true);
         page = false;
-        btn("FILE", { 82, 2, 90, 34 }, [this] { fileMenu(); });
+        btn("FILE", { 8, 2, 90, 34 }, [this] { fileMenu(); });
         btn("MIDI LEARN", { 1728, 2, 100, 34 }, [this] { openLearn(true); });
         initFolders();
         btn("STYLE", { 16, 50, 450, 30 }, [this] { currentDir().revealToUser(); });
@@ -500,12 +500,12 @@ struct Canvas : Component, private Timer {
         const int padKeys[] = { 49, 39, 54, 56 };   // crash, clap, tamborin, cowbell
         for (int i = 0; i < 4; ++i) btn("PAD " + String(i + 1), { 280 + i * 94, 524, 90, 40 }, [this, k = padKeys[i]] { e.pad(k); });
         btn("PC LEARN", { 1620, 2, 100, 34 }, [this] { openLearn(false); });
-        eqBtn = btn("EQ", { 8, 2, 70, 34 }, [this] { togglePop(eqPanel); });
-        skinBtn = btn("SKIN", { 1832, 2, 60, 34 }, [this] { togglePop(skinPanel); });
+        eqBtn = btn("EQ", { 878, 46, 68, 28 }, [this] { togglePop(eqPanel); });
+        skinBtn = btn("SKIN", { 954, 46, 68, 28 }, [this] { togglePop(skinPanel); });
         eqPanel.title = "EQ STYLE"; eqPanel.marks = { "60", "150", "400", "1K", "3.5K", "10K" };
         skinPanel.title = "SKIN";
-        addChildComponent(eqPanel); eqPanel.setBounds(8, 40, 412, 204);
-        addChildComponent(skinPanel); skinPanel.setBounds(1776, 40, 116, 192);
+        addChildComponent(eqPanel); eqPanel.setBounds(744, 78, 412, 204);
+        addChildComponent(skinPanel); skinPanel.setBounds(892, 78, 116, 192);
         const char* skinNames[] = { "SILVER", "ABU-ABU", "HITAM" };
         for (int i = 0; i < 3; ++i) {
             skinB[i] = popSkins.add(new TextButton(skinNames[i]));
@@ -544,7 +544,7 @@ struct Canvas : Component, private Timer {
         nameBox->setColour(Label::textWhenEditingColourId, Colours::black);
         nameBox->onTextChange = [this] { nameFile(current).replaceWithText(nameBox->getText()); bankLabel(current); };
         select(0);
-        btn("MIDI / AUDIO", { 176, 2, 170, 34 }, [this] {
+        btn("MIDI / AUDIO", { 102, 2, 170, 34 }, [this] {
             DialogWindow::LaunchOptions o;
             auto* p = new AudioDeviceSelectorComponent(dm, 0, 0, 2, 8, true, false, true, false);
             p->setSize(520, 440);
@@ -593,13 +593,18 @@ struct Canvas : Component, private Timer {
                 grid[r][n]->setColour(ToggleButton::tickDisabledColourId, Colours::black);
                 grid[r][n]->onClick = [this, r, n] { e.drum[jmax(0, shown)][r][n] = grid[r][n]->getToggleState(); };
             }
-        if (file("PCArrangerSF2.txt").existsAsFile()) loadFont(File(file("PCArrangerSF2.txt").loadFileAsString()));
         ghost.setInterceptsMouseClicks(false, false); ghost.setColour(Label::backgroundColourId, Colours::black.withAlpha(0.8f)); ghost.setColour(Label::textColourId, Colours::white);
         addChildComponent(ghost);
-        preload();
+        message = "Memuat suara, mohon tunggu...";
         applySkin();
         show(false);
         startTimerHz(30);
+    }
+
+    void loadSounds() {
+        message = "Siap";
+        if (file("PCArrangerSF2.txt").existsAsFile()) loadFont(File(file("PCArrangerSF2.txt").loadFileAsString()));
+        preload();
     }
 
     void mouseDown(const MouseEvent& ev) override {
@@ -883,14 +888,11 @@ private:
         p.setVisible(open); if (open) p.toFront(false);
         (&p == &eqPanel ? eqBtn : skinBtn)->setToggleState(open, dontSendNotification);
     }
-    // Huruf V besar di tengah, tulisan "arranger" menimpa di depannya
+    // "V Arranger" dalam kotak putih dengan 2 garis hitam tipis
     void drawTitle(Graphics& g) {
-        g.setColour(Colour(0xff1e88ff)); g.setFont(FontOptions(58.0f, Font::bold));
-        g.drawText("V", 900, -4, 100, 50, Justification::centred);
-        g.setFont(FontOptions(22.0f, Font::bold));
-        g.setColour(Colour(skin().bg));   // garis tepi supaya terbaca di atas huruf V
-        for (int dx = -2; dx <= 2; dx += 2) for (int dy = -2; dy <= 2; dy += 2) g.drawText("arranger", 850 + dx, 9 + dy, 200, 26, Justification::centred);
-        g.setColour(Colour(skin().ink)); g.drawText("arranger", 850, 9, 200, 26, Justification::centred);
+        g.setColour(Colours::white); g.fillRoundedRectangle(820.0f, 2.0f, 260.0f, 38.0f, 5.0f);
+        g.setColour(Colours::black); g.fillRect(830, 7, 240, 1); g.fillRect(830, 34, 240, 1);
+        g.setFont(FontOptions(23.0f, Font::bold)); g.drawText("V Arranger", 820, 9, 260, 24, Justification::centred);
     }
     void savePattern(const File& f) {
         String t; for (auto& v : e.drum) for (auto& r : v) for (auto& b : r) t << (b ? '1' : '0');
@@ -1183,14 +1185,12 @@ class Main : public Component {
 public:
     Main() {
         setLookAndFeel(&look);
-        auto xml = parseXML(settings());
-        dm.initialise(0, 2, xml.get(), true);
-        for (auto& d : MidiInput::getAvailableDevices()) dm.setMidiInputDeviceEnabled(d.identifier, true);
-        dm.addMidiInputDeviceCallback({}, &e.collector);
-        dm.addAudioCallback(&e);
         canvas = std::make_unique<Canvas>(e, dm);
         addAndMakeVisible(*canvas);
         setSize(1240, 595);
+        // jendela digambar dulu, baru audio, SoundFont, dan VST dimuat
+        Component::SafePointer<Main> safe(this);
+        Timer::callAfterDelay(300, [safe] { if (auto* m = safe.getComponent()) m->startSound(); });
     }
     ~Main() override {
         if (auto xml = dm.createStateXml()) xml->writeTo(settings());
@@ -1199,12 +1199,67 @@ public:
     }
     void resized() override { canvas->setTransform(AffineTransform::scale(getWidth() / 1900.0f, getHeight() / 912.0f)); }
 private:
+    void startSound() {
+        auto xml = parseXML(settings());
+        dm.initialise(0, 2, xml.get(), true);
+        for (auto& d : MidiInput::getAvailableDevices()) dm.setMidiInputDeviceEnabled(d.identifier, true);
+        dm.addMidiInputDeviceCallback({}, &e.collector);
+        dm.addAudioCallback(&e);
+        canvas->loadSounds();
+    }
     static File settings() { return File::getSpecialLocation(File::userApplicationDataDirectory).getChildFile("PCAAudio.xml"); }
     Silver look;
     Engine e;
     AudioDeviceManager dm;
     std::unique_ptr<Canvas> canvas;
 };
+
+// Ikon: huruf V di dalam lingkaran garis putih tipis, latar abu-abu
+static Image appIcon() {
+    Image img(Image::ARGB, 256, 256, true, SoftwareImageType());
+    {
+        Graphics g(img);
+        g.setColour(Colour(0xff7d8084)); g.fillRoundedRectangle(0.0f, 0.0f, 256.0f, 256.0f, 48.0f);
+        g.setColour(Colours::white); g.drawEllipse(28.0f, 28.0f, 200.0f, 200.0f, 7.0f);
+        Path v;
+        v.startNewSubPath(76, 82); v.lineTo(104, 82); v.lineTo(128, 148); v.lineTo(152, 82);
+        v.lineTo(180, 82); v.lineTo(141, 182); v.lineTo(115, 182); v.closeSubPath();
+        g.fillPath(v);
+    }
+    return img;
+}
+
+// Membuat shortcut "V Arranger" di desktop (sekali, atau lagi kalau exe dipindah)
+static void makeShortcut() {
+   #if JUCE_WINDOWS
+    const auto exe = File::getSpecialLocation(File::currentExecutableFile);
+    const auto dir = File::getSpecialLocation(File::userDocumentsDirectory).getChildFile("V Arranger");
+    const auto done = File::getSpecialLocation(File::userApplicationDataDirectory).getChildFile("PCAShortcut.txt");
+    if (done.loadFileAsString() == exe.getFullPathName()) return;
+    dir.createDirectory();
+
+    MemoryOutputStream png; PNGImageFormat().writeImageToStream(appIcon(), png);
+    MemoryOutputStream ico;
+    ico.writeShort(0); ico.writeShort(1); ico.writeShort(1);                       // header ICO
+    ico.writeByte(0); ico.writeByte(0); ico.writeByte(0); ico.writeByte(0);        // 256 x 256
+    ico.writeShort(1); ico.writeShort(32); ico.writeInt((int) png.getDataSize()); ico.writeInt(22);
+    ico.write(png.getData(), png.getDataSize());
+    const auto icon = dir.getChildFile("V Arranger.ico");
+    icon.replaceWithData(ico.getData(), ico.getDataSize());
+
+    auto quoted = [](const String& t) { return "'" + t.replace("'", "''") + "'"; };
+    const auto link = File::getSpecialLocation(File::userDesktopDirectory).getChildFile("V Arranger.lnk");
+    const String script = "$s=(New-Object -ComObject WScript.Shell).CreateShortcut(" + quoted(link.getFullPathName()) + "); "
+        "$s.TargetPath=" + quoted(exe.getFullPathName()) + "; "
+        "$s.WorkingDirectory=" + quoted(exe.getParentDirectory().getFullPathName()) + "; "
+        "$s.IconLocation=" + quoted(icon.getFullPathName() + ",0") + "; $s.Save()";
+    Thread::launch([script, done, path = exe.getFullPathName()] {   // tidak menahan tampilan
+        ChildProcess c;
+        if (c.start(StringArray { "powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", script })
+            && c.waitForProcessToFinish(15000) && c.getExitCode() == 0) done.replaceWithText(path);
+    });
+   #endif
+}
 
 struct Window : DocumentWindow {
     Window() : DocumentWindow("V Arranger", Colours::black, allButtons) {
@@ -1220,7 +1275,11 @@ struct App : JUCEApplication {
     std::unique_ptr<Window> w;
     const String getApplicationName() override { return "PC Arranger Studio"; }
     const String getApplicationVersion() override { return "0.8.0"; }
-    void initialise(const String&) override { w = std::make_unique<Window>(); }
+    void initialise(const String&) override {
+        w = std::make_unique<Window>();
+        if (auto* peer = w->getPeer()) peer->setIcon(appIcon());
+        makeShortcut();
+    }
     void shutdown() override { w.reset(); }
 };
 START_JUCE_APPLICATION(App)
