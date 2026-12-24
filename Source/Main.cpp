@@ -740,7 +740,10 @@ private:
             else waiting = waiting == a ? -1 : a;
             grabKeyboardFocus(); refreshLearn(); };
         make("HAPUS SEMUA", { 690, 8, 140, 34 })->onClick = [this, first, count] { for (int i = 0; i < count; ++i) assign(learnMidi, first + i, 0); waiting = -1; refreshLearn(); };
-        make("TUTUP", { 838, 8, 110, 34 })->onClick = [this] { MessageManager::callAsync([safe = Component::SafePointer<Canvas>(this)] { if (safe) safe->closeLearn(); }); };
+        make("TUTUP", { 838, 8, 110, 34 })->onClick = [this] {
+            Component::SafePointer<Canvas> safe(this);   // ditutup setelah klik selesai diproses
+            MessageManager::callAsync([safe] { if (auto* canvas = safe.getComponent()) canvas->closeLearn(); });
+        };
         grabKeyboardFocus(); refreshLearn();
     }
     template <class T> T* add(T* c, Rectangle<int> r) {
