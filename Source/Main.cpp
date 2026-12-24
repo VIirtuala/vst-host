@@ -16,14 +16,26 @@ public:
     std::atomic<int> section { MainA }, pending { -1 }, root { 0 }, type { 0 }, tempo { 110 };
     std::atomic<bool> drum[2][3][16] {};
 
-    std::unique_ptr<AudioPluginInstance> vst[3];
+    AudioPluginInstance* vst[3] {};
     MidiBuffer vmidi[3]; AudioBuffer<float> vbuf; int block = 512;
-    std::atomic<int> exprCC[3], wire[3];
+    std::atomic<int> exprCC[3], exprVal[3], wire[3][2];
+    std::atomic<bool> on[3];
+    int rightHeld = 0;
     std::atomic<bool> learning[3];
     std::atomic<float> energy[12] {};
-    void setVst(int p, std::unique_ptr<AudioPluginInstance> v) {
-        if (v) v->prepareToPlay(rate, block);
-        { const ScopedLock l(lock); std::swap(vst[p], v); vmidi[p].clear(); }
+    void quiet(int p) {
+        vmidi[p].addEvent(MidiMessage::controllerEvent(1, 64, 0), 0);
+        vmidi[p].addEvent(MidiMessage::allNotesOff(1), 0);
+    }
+    void setVst(int p, AudioPluginInstance* v) {
+        if (v && (v->getSampleRate() != rate || v->getBlockSize() < block)) v->prepareToPlay(rate, block);
+        const ScopedLock l(lock); vst[p] = v; vmidi[p].clear(); quiet(p);
+        if (v && exprCC[p] >= 0) vmidi[p].addEvent(MidiMessage::controllerEvent(1, 11, exprVal[p]), 0);
+    }
+    void power(int p, bool b) {
+        const int ch[] = { 3, 0, 4 };
+        const ScopedLock l(lock); on[p] = b;
+        if (!b) { quiet(p); if (font) tsf_channel_note_off_all(font, ch[p]); }
     }
     void part(int p, int ch, const MidiMessage& m) {
         if (vst[p]) { vmidi[p].addEvent(m, 0); if (m.isNoteOn()) energy[m.getNoteNumber() % 12] = m.getFloatVelocity(); }
@@ -31,7 +43,7 @@ public:
     }
     StringArray presets() { const ScopedLock l(lock); StringArray a; if (font) for (int i = 0; i < tsf_get_presetcount(font); ++i) a.add(tsf_get_presetname(font, i)); return a; }
     void setPreset(int ch, int index) { const ScopedLock l(lock); if (font && index >= 0) tsf_channel_set_presetindex(font, ch, index); }
-    Engine() { for (int p = 0; p < 3; ++p) { exprCC[p] = -1; wire[p] = 0; learning[p] = false; } resetPattern(); std::fill(sent, sent + 128, -1); }
+    Engine() { for (int p = 0; p < 3; ++p) { exprCC[p] = -1; exprVal[p] = 100; wire[p][0] = 0; wire[p][1] = 1; on[p] = p == 1; learning[p] = false; } resetPattern(); std::fill(sent, sent + 128, -1); }
     void setVolume(int ch, float db) {
         const ScopedLock l(lock);
         vol[ch] = db <= -26.0f ? 0.0f : Decibels::decibelsToGain(db);
@@ -40,7 +52,8 @@ public:
     void panic() {
         stop();
         const ScopedLock l(lock);
-        for (auto& v : vst) if (v) v->reset();
+        for (int p = 0; p < 3; ++p) quiet(p);
+        rightHeld = 0;
         held.clear();
         if (font) for (int c = 0; c < 10; ++c) tsf_channel_note_off_all(font, c);
     }
@@ -114,8 +127,11 @@ public:
                 vbuf.setSize(jmax(2, vst[p]->getTotalNumInputChannels(), vst[p]->getTotalNumOutputChannels()), n, false, false, true);
                 vbuf.clear();
                 vst[p]->processBlock(vbuf, vmidi[p]);
-                const int w = wire[p], first = w * 2 + 1 < chans ? w * 2 : 0;
-                if (w >= 0) for (int c = 0; c < 2 && first + c < chans; ++c) FloatVectorOperations::addWithMultiply(out[first + c], vbuf.getReadPointer(c), vol[chOf[p]], n);
+                for (int c = 0; c < 2; ++c) {
+                    int w = wire[p][c];
+                    if (w >= chans) w = c;
+                    if (w >= 0 && w < chans) FloatVectorOperations::addWithMultiply(out[w], vbuf.getReadPointer(c), vol[chOf[p]], n);
+                }
             }
             vmidi[p].clear();
         }
@@ -141,17 +157,21 @@ private:
         const int k = m.getNoteNumber();
         if (m.isNoteOn()) {
             if (k < split) {
-                if (acmp || vol[3] > 0) part(0, 3, m); else note(0, k, m.getFloatVelocity());
+                if (on[0]) part(0, 3, m); else if (!acmp && on[1]) part(1, 0, m);
                 if (acmp) { held.addIfNotAlreadyThere(k); detect(); }
             } else {
                 sent[k] = jlimit(0, 127, k + trans + 12 * oct);
                 auto t = m; t.setNoteNumber(sent[k]);
-                part(1, 0, t); part(2, 4, t);
+                ++rightHeld;
+                if (on[1]) part(1, 0, t);
+                if (on[2]) part(2, 4, t);
             }
         } else if (m.isNoteOff()) {
             const int key = sent[k] >= 0 ? sent[k] : k;
             for (auto& b : vmidi) b.addEvent(MidiMessage::noteOff(1, key), 0);
-            off(0, key); off(3, key); off(4, key); sent[k] = -1;
+            off(0, key); off(3, key); off(4, key);
+            if (sent[k] >= 0 && --rightHeld <= 0) { rightHeld = 0; for (int p = 1; p < 3; ++p) quiet(p); }
+            sent[k] = -1;
             if (held.contains(k)) {
                 held.removeFirstMatchingValue(k);
                 if (held.isEmpty() && syncStop && playing) { stop(); syncStart = true; }
@@ -159,7 +179,7 @@ private:
         } else {
             for (int p = 0; p < 3; ++p) {
                 if (m.isController() && learning[p]) { exprCC[p] = m.getControllerNumber(); learning[p] = false; }
-                if (m.isController() && m.getControllerNumber() == exprCC[p]) vmidi[p].addEvent(MidiMessage::controllerEvent(1, 11, m.getControllerValue()), 0);
+                if (m.isController() && m.getControllerNumber() == exprCC[p]) exprVal[p] = m.getControllerValue(), vmidi[p].addEvent(MidiMessage::controllerEvent(1, 11, m.getControllerValue()), 0);
                 else vmidi[p].addEvent(m, 0);
             }
             if (font && m.isController()) tsf_channel_midi_control(font, 0, m.getControllerNumber(), m.getControllerValue());
@@ -212,6 +232,7 @@ struct Silver : LookAndFeel_V4 {
         auto r = b.getLocalBounds().toFloat().reduced(1.5f);
         g.setGradientFill(ColourGradient(Colour(down ? 0xffa8a8a8 : 0xfff2f2f2), 0, 0, Colour(0xffaeaeae), 0, r.getBottom(), false));
         g.fillRoundedRectangle(r, 5);
+        if (b.getProperties().contains("lamp")) { g.setColour(b.getToggleState() ? Colour(0xff1470ff) : Colour(0xffe01818)); g.fillEllipse(8, r.getCentreY() - 7, 14, 14); }
         g.setColour(Colour(b.getToggleState() ? 0xff1e88ff : 0xff6e6e6e));
         g.drawRoundedRectangle(r, 5, b.getToggleState() ? 3.0f : 1.0f);
     }
@@ -244,24 +265,34 @@ struct Chip : TextButton {
 };
 
 struct Wiring : Component {
-    std::atomic<int>& wire; String name; juce::Point<float> drag; bool dragging = false;
-    Wiring(std::atomic<int>& w, String n) : wire(w), name(n) {}
-    juce::Point<float> jack(int i) const { return { getWidth() - 120.0f, 30.0f + i * 40.0f }; }
+    std::atomic<int>* wire; String name; juce::Point<float> drag; int held = -1;
+    Wiring(std::atomic<int>* w, String n) : wire(w), name(n) {}
+    juce::Point<float> from(int c) const { return { 150.0f, 50.0f + c * 50.0f }; }
+    juce::Point<float> jack(int i) const { return { getWidth() - 100.0f, 20.0f + i * 36.0f }; }
     void paint(Graphics& g) override {
         g.fillAll(Colour(0xff202020)); g.setColour(Colours::white);
-        g.drawText(name, 8, 40, 130, 30, Justification::centred); g.drawRoundedRectangle(8, 30, 130, 50, 6, 2);
-        for (int i = 0; i < 2; ++i) { g.setColour(Colours::silver); g.fillEllipse(Rectangle<float>(18, 18).withCentre(jack(i))); g.drawText("Soundcard " + String(i * 2 + 1) + "-" + String(i * 2 + 2), getWidth() - 106, (int) jack(i).y - 10, 104, 20, Justification::left); }
-        const juce::Point<float> a(138, 55); const int w = wire;
-        const auto b = dragging ? drag : w >= 0 ? jack(w) : juce::Point<float>(190, 90);
-        Path p; p.startNewSubPath(a); p.cubicTo(a.x + 80, a.y + 50, b.x - 80, b.y + 50, b.x, b.y);
-        g.setColour(Colours::orange); g.strokePath(p, PathStrokeType(6)); g.fillEllipse(Rectangle<float>(14, 14).withCentre(b));
+        g.drawFittedText(name, 6, 40, 110, 70, Justification::centred, 3); g.drawRoundedRectangle(6, 25, 150, 100, 6, 2);
+        for (int i = 0; i < 4; ++i) { g.setColour(Colours::silver); g.fillEllipse(Rectangle<float>(18, 18).withCentre(jack(i))); g.drawText("OUT " + String(i + 1), getWidth() - 84, (int) jack(i).y - 10, 80, 20, Justification::left); }
+        for (int c = 0; c < 2; ++c) {
+            const auto a = from(c); const int w = wire[c];
+            const auto b = held == c ? drag : w >= 0 ? jack(w) : a.translated(50, 30);
+            Path p; p.startNewSubPath(a); p.cubicTo(a.x + 80, a.y + 40, b.x - 80, b.y + 40, b.x, b.y);
+            g.setColour(c == 0 ? Colours::white : Colours::red); g.strokePath(p, PathStrokeType(6));
+            g.fillEllipse(Rectangle<float>(14, 14).withCentre(a)); g.fillEllipse(Rectangle<float>(14, 14).withCentre(b));
+            g.drawText(c == 0 ? "L" : "R", (int) a.x - 28, (int) a.y - 10, 18, 20, Justification::centred);
+        }
     }
-    void mouseDrag(const MouseEvent& ev) override { dragging = true; drag = ev.position; repaint(); }
+    void mouseDown(const MouseEvent& ev) override {
+        held = -1;
+        for (int c = 0; c < 2; ++c) if (ev.position.getDistanceFrom(from(c)) < 22 || (wire[c] >= 0 && ev.position.getDistanceFrom(jack(wire[c])) < 14)) held = c;
+        drag = ev.position;
+    }
+    void mouseDrag(const MouseEvent& ev) override { drag = ev.position; repaint(); }
     void mouseUp(const MouseEvent& ev) override {
-        if (!dragging) return;
-        dragging = false; wire = -1;
-        for (int i = 0; i < 2; ++i) if (ev.position.getDistanceFrom(jack(i)) < 20) wire = i;
-        repaint();
+        if (held < 0 || !ev.mouseWasDraggedSinceMouseDown()) { held = -1; return; }
+        wire[held] = -1;
+        for (int i = 0; i < 4; ++i) if (ev.position.getDistanceFrom(jack(i)) < 18) wire[held] = i;
+        held = -1; repaint();
     }
 };
 
@@ -269,13 +300,13 @@ struct PluginWindow : DocumentWindow {
     TextButton save { "SAVE" }, learn;
     struct Body : Component {
         std::unique_ptr<AudioProcessorEditor> ed; TextButton &b, &l; Wiring wiring;
-        Body(AudioProcessorEditor* a, TextButton& s, TextButton& t, std::atomic<int>& w, String n, bool swam) : ed(a), b(s), l(t), wiring(w, n) {
+        Body(AudioProcessorEditor* a, TextButton& s, TextButton& t, std::atomic<int>* w, String n, bool swam) : ed(a), b(s), l(t), wiring(w, n) {
             addAndMakeVisible(*ed); addAndMakeVisible(b); addChildComponent(l); l.setVisible(swam); addAndMakeVisible(wiring); fit(); }
-        void fit() { setSize(jmax(440, ed->getWidth()), ed->getHeight() + 146); b.setBounds(0, 0, 110, 34); l.setBounds(114, 0, getWidth() - 114, 34);
-            ed->setTopLeftPosition(0, 36); wiring.setBounds(0, getHeight() - 110, getWidth(), 110); }
+        void fit() { setSize(jmax(440, ed->getWidth()), ed->getHeight() + 186); b.setBounds(0, 0, 110, 34); l.setBounds(114, 0, getWidth() - 114, 34);
+            ed->setTopLeftPosition(0, 36); wiring.setBounds(0, getHeight() - 150, getWidth(), 150); }
         void childBoundsChanged(Component* c) override { if (c == ed.get()) fit(); }
     };
-    PluginWindow(AudioPluginInstance& p, std::atomic<int>& wire) : DocumentWindow(p.getName(), Colours::darkgrey, closeButton) {
+    PluginWindow(AudioPluginInstance& p, std::atomic<int>* wire) : DocumentWindow(p.getName(), Colours::darkgrey, closeButton) {
         setUsingNativeTitleBar(true);
         AudioProcessorEditor* ed = p.hasEditor() ? p.createEditorIfNeeded() : nullptr;
         if (ed == nullptr) ed = new GenericAudioProcessorEditor(p);
@@ -313,9 +344,10 @@ struct Canvas : Component, private Timer {
             b->onClick = [this, name, i] { useStyle(name); hue = i / 16.0f; };
             b->edit = [this, name, i] { useStyle(name); hue = i / 16.0f; show(true); };
         }
-        for (int i = 0; i < 3; ++i) faders[i] = fader({ 1590 + i * 115, 48, 56, 250 }, i == 0 ? 3 : i == 1 ? 0 : 4, i == 1 ? 0 : -26);
+        for (int i = 0; i < 3; ++i) faders[i] = fader({ 1590 + i * 115, 48, 56, 250 }, i == 0 ? 3 : i == 1 ? 0 : 4, 0);
         const char* parts3[] = { "LEFT", "RH 1", "RH 2" };
-        for (int i = 0; i < 3; ++i) partB[i] = btn(parts3[i], { 1564 + i * 111, 308, 108, 52 }, [this, i] { pickInstrument(i); });
+        for (int i = 0; i < 3; ++i) partB[i] = btn(parts3[i], { 1564 + i * 111, 308, 108, 52 }, [this, i] { if (!ModifierKeys::currentModifiers.isPopupMenu()) e.power(i, !e.on[i]); });
+        for (int i = 0; i < 3; ++i) { partB[i]->getProperties().set("lamp", true); partB[i]->addMouseListener(this, false); partB[i]->setTriggeredOnMouseDown(true); }
         auto* sp = slider({ 90, 395, 910, 28 }, false);
         sp->setRange(36, 84, 1); sp->setValue(e.split.load());
         sp->onValueChange = [this, sp] { e.split = (int) sp->getValue(); };
@@ -388,10 +420,14 @@ struct Canvas : Component, private Timer {
         keyboard.setKeyWidth(1886 / 36.0f);
         keyboard.setKeyPressBaseOctave(5);
         if (file("PCArrangerSF2.txt").existsAsFile()) loadFont(File(file("PCArrangerSF2.txt").loadFileAsString()));
+        preload();
         show(false);
         startTimerHz(30);
     }
 
+    void mouseDown(const MouseEvent& ev) override {
+        for (int i = 0; i < 3; ++i) if (ev.eventComponent == partB[i] && ev.mods.isPopupMenu()) pickInstrument(i);
+    }
     void paint(Graphics& g) override {
         g.fillAll(Colour(0xffb9b9b9));
         g.setColour(Colour(0xff111111)); g.setFont(FontOptions(24.0f, Font::bold));
@@ -434,7 +470,9 @@ private:
     int inst[3] { -1, -1, -1 };
     String styleName, vstPath[3], partName[3];
     VST3PluginFormat vst3;
+    std::map<String, std::unique_ptr<AudioPluginInstance>> pool;
     std::unique_ptr<PluginWindow> editor[3];
+    Image picture; String pictureFor { "?" };
     std::unique_ptr<Viewport> list;
     bool locked[3] {}; float hue = 0.0f, bars[12] {};
     OwnedArray<Component> widgets; Array<Component*> pageA, pageB;
@@ -495,6 +533,18 @@ private:
     void preview(Graphics& g) {
         const String n = partName[1].toLowerCase();
         auto has = [&n](const char* words) { for (auto& w : StringArray::fromTokens(words, false)) if (n.contains(w)) return true; return false; };
+        const auto folder = File::getSpecialLocation(File::userDocumentsDirectory).getChildFile("PC Arranger Gambar");
+        folder.createDirectory();
+        if (partName[1] != pictureFor) {
+            pictureFor = partName[1]; picture = {};
+            for (auto& f : folder.findChildFiles(File::findFiles, false, "*.png;*.jpg;*.jpeg"))
+                if (n.contains(f.getFileNameWithoutExtension().toLowerCase())) { picture = ImageCache::getFromFile(f); break; }
+        }
+        if (picture.isValid()) {
+            g.drawImageWithin(picture, 1140, 56, 390, 225, RectanglePlacement::centred);
+            g.setColour(Colours::white); g.drawText(partName[1], 1180, 290, 340, 28, Justification::centred);
+            return;
+        }
         Path p;
         if (has("violin viola cello string guitar bass")) { p.addEllipse(70, 90, 110, 100); p.addEllipse(85, 45, 80, 75); p.addRectangle(117, -20, 16, 90); }
         else if (has("sax trumpet trombone brass horn tuba")) { p.addRoundedRectangle(20, 90, 180, 24, 12); p.addTriangle(170, 102, 250, 50, 250, 154); for (int i = 0; i < 3; ++i) p.addRectangle(70 + i * 30.0f, 60, 14, 32); }
@@ -514,7 +564,7 @@ private:
         const char* label[] = { "LEFT", "RH 1", "RH 2" };
         const auto names = e.presets();
         partName[p] = e.vst[p] ? e.vst[p]->getName() : isPositiveAndBelow(inst[p], names.size()) ? names[inst[p]] : String("Piano");
-        partB[p]->setButtonText(String(label[p]) + "\n" + partName[p]);
+        partB[p]->setButtonText(label[p]);
     }
     void setInstrument(int p, int index) {
         const int ch[] = { 3, 0, 4 };
@@ -533,37 +583,52 @@ private:
         m.addSubMenu("VST", v);
         m.showMenuAsync(PopupMenu::Options().withTargetComponent(partB[p]));
     }
-    void unmute(int p) { if (faders[p]->getValue() <= -26) faders[p]->setValue(0); }
+    void unmute(int p) { e.power(p, true); if (faders[p]->getValue() <= -26) faders[p]->setValue(0); }
     StringArray plugins() { return vst3.searchPathsForPlugins(vst3.getDefaultLocationsToSearch(), true, false); }
-    static File vstFile(const String& path) { return file("PCAVst" + String::toHexString(path.hashCode64()) + ".txt"); }
-    static void apply(AudioPluginInstance& v, const String& base64) {
-        MemoryBlock m; if (m.fromBase64Encoding(base64)) v.setStateInformation(m.getData(), (int) m.getSize());
-    }
+    static File vstFile(const String& path) { return file("PCASwam" + String::toHexString(path.hashCode64()) + ".txt"); }
     static String stateOf(AudioPluginInstance& v) { MemoryBlock m; v.getStateInformation(m); return m.toBase64Encoding(); }
-    bool loadVst(int p, const String& path) {
+    static String keyOf(int p, const String& path, const String& state) { return String(p) + path + String::toHexString(state.hashCode64()); }
+    AudioPluginInstance* fetch(int p, const String& path, const String& state) {
+        const String key = keyOf(p, path, state);
+        if (pool.count(key)) return pool[key].get();
         OwnedArray<PluginDescription> found; vst3.findAllTypesForFile(found, path);
         AudioPluginFormatManager fm; fm.addFormat(new VST3PluginFormat());
         String error = "bukan VST3 instrumen";
-        for (auto* d : found) if (d->isInstrument) {
+        for (auto* d : found) if (d->isInstrument)
             if (auto v = fm.createPluginInstance(*d, 44100, e.block, error)) {
-                editor[p].reset();
-                StringArray saved; saved.addLines(vstFile(path).loadFileAsString());
-                locked[p] = saved.size() >= 3;
-                e.exprCC[p] = locked[p] ? saved[0].getIntValue() : -1;
-                e.wire[p] = locked[p] ? saved[1].getIntValue() : 0;
-                if (locked[p]) apply(*v, saved[2]);
-                message = "VST aktif: " + v->getName();
-                vstPath[p] = path; e.setVst(p, std::move(v)); refresh(p); unmute(p); return true;
+                MemoryBlock m; if (state.isNotEmpty() && m.fromBase64Encoding(state)) v->setStateInformation(m.getData(), (int) m.getSize());
+                v->prepareToPlay(44100, e.block);
+                return (pool[key] = std::move(v)).get();
             }
-        }
-        message = "Gagal memuat VST: " + error; return false;
+        message = "Gagal memuat VST: " + error; return nullptr;
     }
-    void removeVst(int p) { editor[p].reset(); e.learning[p] = false; e.setVst(p, nullptr); vstPath[p].clear(); refresh(p); }
+    void use(int p, AudioPluginInstance* v, const String& path) {
+        editor[p].reset(); e.learning[p] = false; vstPath[p] = v ? path : String(); e.setVst(p, v); refresh(p);
+    }
+    void preload() {
+        for (int i = 0; i < 16; ++i) {
+            StringArray v; v.addLines(file("PCABank3_" + String(i + 1) + ".txt").loadFileAsString());
+            if (v.size() >= 28) for (int p = 0; p < 3; ++p) if (v[10 + p * 6].isNotEmpty()) fetch(p, v[10 + p * 6], v[11 + p * 6]);
+        }
+    }
+    bool loadVst(int p, const String& path) {
+        StringArray saved; saved.addLines(vstFile(path).loadFileAsString());
+        const bool has = saved.size() >= 5;
+        auto* v = fetch(p, path, has ? saved[4] : String());
+        if (v == nullptr) return false;
+        locked[p] = has;
+        e.exprCC[p] = has ? saved[0].getIntValue() : -1;
+        e.wire[p][0] = has ? saved[1].getIntValue() : 0; e.wire[p][1] = has ? saved[2].getIntValue() : 1;
+        e.exprVal[p] = has ? saved[3].getIntValue() : 100;
+        use(p, v, path); unmute(p); message = "VST aktif: " + v->getName(); return true;
+    }
+    void removeVst(int p) { use(p, nullptr, {}); }
     void editVst(int p) {
         if (!editor[p]) {
             editor[p] = std::make_unique<PluginWindow>(*e.vst[p], e.wire[p]);
             editor[p]->save.onClick = [this, p] {
-                vstFile(vstPath[p]).replaceWithText(String(e.exprCC[p].load()) + "\n" + String(e.wire[p].load()) + "\n" + stateOf(*e.vst[p]));
+                StringArray v { String(e.exprCC[p].load()), String(e.wire[p][0].load()), String(e.wire[p][1].load()), String(e.exprVal[p].load()), stateOf(*e.vst[p]) };
+                vstFile(vstPath[p]).replaceWithText(v.joinIntoString("\n"));
                 locked[p] = true; e.learning[p] = false; message = "VST tersimpan";
             };
             editor[p]->learn.onClick = [this, p] {
@@ -593,19 +658,32 @@ private:
     }
     void store(int i) {
         StringArray v { String(inst[0]), String(inst[1]), String(inst[2]), String(e.tempo.load()), String(e.split.load()), String(e.trans.load()), String(e.oct.load()) };
-        for (int p = 0; p < 3; ++p) { v.add(vstPath[p]); v.add(e.vst[p] ? stateOf(*e.vst[p]) : String("-")); }
-        file("PCAMem" + String(i + 1) + ".txt").replaceWithText(v.joinIntoString("\n"));
+        for (int p = 0; p < 3; ++p) v.add(e.on[p] ? "1" : "0");
+        for (int p = 0; p < 3; ++p) {
+            const String state = e.vst[p] ? stateOf(*e.vst[p]) : String("-");
+            if (e.vst[p]) for (auto it = pool.begin(); it != pool.end(); ++it) if (it->second.get() == e.vst[p]) {
+                const String key = keyOf(p, vstPath[p], state);
+                if (!pool.count(key)) { auto keep = std::move(it->second); pool.erase(it); pool[key] = std::move(keep); }
+                break;
+            }
+            v.add(vstPath[p]); v.add(state);
+            v.add(String(e.exprCC[p].load())); v.add(String(e.wire[p][0].load())); v.add(String(e.wire[p][1].load())); v.add(String(e.exprVal[p].load()));
+        }
+        file("PCABank3_" + String(i + 1) + ".txt").replaceWithText(v.joinIntoString("\n"));
+        preload();
         saving = false; message = "Tersimpan di bank " + String(i + 1);
     }
     void bank(int i) {
         if (saving) { store(i); return; }
-        StringArray v; v.addLines(file("PCAMem" + String(i + 1) + ".txt").loadFileAsString());
-        if (v.size() < 13) { message = "Bank kosong"; return; }
+        StringArray v; v.addLines(file("PCABank3_" + String(i + 1) + ".txt").loadFileAsString());
+        if (v.size() < 28) { message = "Bank kosong"; return; }
         for (int p = 0; p < 3; ++p) {
-            const String path = v[7 + p * 2];
-            if (path.isEmpty()) removeVst(p);
-            else if (path == vstPath[p] || loadVst(p, path)) apply(*e.vst[p], v[8 + p * 2]);
-            setInstrument(p, v[p].getIntValue());
+            const int at = 10 + p * 6;
+            e.exprCC[p] = v[at + 2].getIntValue(); e.wire[p][0] = v[at + 3].getIntValue(); e.wire[p][1] = v[at + 4].getIntValue(); e.exprVal[p] = v[at + 5].getIntValue();
+            locked[p] = e.exprCC[p] >= 0;
+            auto* next = v[at].isEmpty() ? nullptr : fetch(p, v[at], v[at + 1]);
+            if (next != e.vst[p]) use(p, next, v[at]);
+            setInstrument(p, v[p].getIntValue()); e.power(p, v[7 + p] == "1");
         }
         e.tempo = v[3].getIntValue(); e.split = v[4].getIntValue(); e.trans = v[5].getIntValue(); e.oct = v[6].getIntValue();
     }
@@ -636,6 +714,7 @@ private:
             const String cc = e.exprCC[p] < 0 ? String("-") : String(e.exprCC[p].load());
             editor[p]->learn.setButtonText(e.learning[p] ? String("Gerakkan expression...") : locked[p] ? "Expression CC " + cc + " TERKUNCI (Shift+klik: ubah)" : "MIDI LEARN Expression (CC " + cc + ")");
         }
+        for (int p = 0; p < 3; ++p) partB[p]->setToggleState(e.on[p], dontSendNotification);
         keyboard.repaint();
         repaint();
     }
