@@ -26,6 +26,26 @@ public:
     float ring[2048] {}; std::atomic<int> ringPos { 0 };
     std::atomic<bool> learning[3];
     std::atomic<float> energy[12] {};
+    std::vector<int> mapped, midiHits; bool midiLearning = false;   // dijaga oleh lock
+    IIRFilter eqFilter[2][6]; float eqDb[6] {};
+    float fadeGain = 1.0f, fadeStep = 0.0f;
+    void updateEq() {
+        for (int c = 0; c < 2; ++c) {
+            const double freq[] = { 60.0, 150.0, 400.0, 1000.0, 3500.0, 10000.0 };
+            for (int n = 0; n < 6; ++n) {
+                const float gain = Decibels::decibelsToGain(eqDb[n]);
+                eqFilter[c][n].setCoefficients(n == 0 ? IIRCoefficients::makeLowShelf(rate, 90.0, 0.7, gain)
+                    : n == 5 ? IIRCoefficients::makeHighShelf(rate, 8000.0, 0.7, gain)
+                             : IIRCoefficients::makePeakFilter(rate, freq[n], 1.0, gain));
+            }
+        }
+    }
+    void setEq(int band, float db) { const ScopedLock l(lock); eqDb[band] = db; updateEq(); }
+    void listen(std::vector<int> ids, bool learn) { const ScopedLock l(lock); mapped = std::move(ids); midiLearning = learn; }
+    std::vector<int> takeHits() { const ScopedLock l(lock); std::vector<int> h; h.swap(midiHits); return h; }
+    void fadeIn()  { start(); const ScopedLock l(lock); fadeGain = 0.0f; fadeStep = 1.0f / (float) (4.0 * rate); }
+    void fadeOut() { const ScopedLock l(lock); fadeStep = -1.0f / (float) (4.0 * rate); }
+    void pad(int key) { const ScopedLock l(lock); restoreLevel(); note(9, key, 0.9f); }
     void quiet(int p) {
         vmidi[p].addEvent(MidiMessage::controllerEvent(1, 64, 0), 0);
         vmidi[p].addEvent(MidiMessage::allNotesOff(1), 0);
@@ -50,7 +70,7 @@ public:
     void setVolume(int ch, float db) {
         const ScopedLock l(lock);
         vol[ch] = db <= -26.0f ? 0.0f : Decibels::decibelsToGain(db);
-        if (font) tsf_channel_set_volume(font, ch, vol[ch]);
+        if (font) tsf_channel_set_volume(synth(ch), ch, vol[ch]);
     }
     void panic() {
         stop();
@@ -58,7 +78,7 @@ public:
         for (int p = 0; p < 3; ++p) quiet(p);
         down.reset();
         held.clear();
-        if (font) for (int c = 0; c < 10; ++c) tsf_channel_note_off_all(font, c);
+        if (font) for (int c = 0; c < 10; ++c) tsf_channel_note_off_all(synth(c), c);
     }
     void resetPattern() {
         for (int v = 0; v < 2; ++v)
@@ -68,38 +88,42 @@ public:
                 drum[v][2][n] = v == 1 || n % 2 == 0;
             }
     }
-    ~Engine() override { if (font) tsf_close(font); }
+    ~Engine() override { if (styleFont) tsf_close(styleFont); if (font) tsf_close(font); }
 
     bool load(const File& file) {
         MemoryBlock data;
         if (!file.loadFileAsData(data)) return false;
         auto* f = tsf_load_memory(data.getData(), (int) data.getSize());
         if (f == nullptr) return false;
-        tsf_set_output(f, TSF_STEREO_UNWEAVED, (int) rate, -6.0f);
-        tsf_set_max_voices(f, 256);
+        auto* st = tsf_copy(f);   // memakai sampel yang sama, memori tidak jadi dua kali
+        if (st == nullptr) { tsf_close(f); return false; }
+        for (auto* t : { f, st }) { tsf_set_output(t, TSF_STEREO_UNWEAVED, (int) rate, -6.0f); tsf_set_max_voices(t, 256); }
         tsf_channel_set_presetnumber(f, 0, 0, 0);
-        tsf_channel_set_presetnumber(f, 1, 33, 0);
-        tsf_channel_set_presetnumber(f, 2, 4, 0);
-        tsf_channel_set_presetnumber(f, 9, 0, 1);
+        tsf_channel_set_presetnumber(st, 1, 33, 0);
+        tsf_channel_set_presetnumber(st, 2, 4, 0);
+        tsf_channel_set_presetnumber(st, 9, 0, 1);
         tsf_channel_set_presetnumber(f, 3, 48, 0);
         tsf_channel_set_presetnumber(f, 4, 48, 0);
-        tsf* old;
-        { const ScopedLock l(lock); old = font; font = f; }
+        tsf *old, *oldStyle;
+        { const ScopedLock l(lock); old = font; oldStyle = styleFont; font = f; styleFont = st; }
+        if (oldStyle) tsf_close(oldStyle);
         if (old) tsf_close(old);
         for (int c = 0; c < 10; ++c) setVolume(c, vol[c] > 0 ? Decibels::gainToDecibels(vol[c]) : -26.0f);
         return true;
     }
-    void start() { const ScopedLock l(lock); step = 0; wait = 0; playing = true; }
-    void stop()  { const ScopedLock l(lock); playing = false; pending = -1; release(); if (section == Intro || section == Ending || section == Fill) section = MainA; }
+    void start() { const ScopedLock l(lock); fadeGain = 1.0f; fadeStep = 0.0f; step = 0; wait = 0; playing = true; }
+    void stop()  { const ScopedLock l(lock); fadeGain = 1.0f; fadeStep = 0.0f; playing = false; pending = -1; release(); if (section == Intro || section == Ending || section == Fill) section = MainA; }
 
     void audioDeviceAboutToStart(AudioIODevice* d) override {
         const ScopedLock l(lock);
         rate = d->getCurrentSampleRate();
+        updateEq();
+        for (auto& c : eqFilter) for (auto& f : c) f.reset();
         collector.reset(rate);
         tmp.resize(16384);
         block = d->getCurrentBufferSizeSamples();
         for (auto& v : vst) if (v) v->prepareToPlay(rate, block);
-        if (font) tsf_set_output(font, TSF_STEREO_UNWEAVED, (int) rate, -6.0f);
+        for (auto* t : { font, styleFont }) if (t) tsf_set_output(t, TSF_STEREO_UNWEAVED, (int) rate, -6.0f);
     }
     void audioDeviceStopped() override {}
 
@@ -120,6 +144,9 @@ public:
                 tsf_render_float(font, tmp.data(), len, 0);
                 FloatVectorOperations::copy(out[0] + done, tmp.data(), len);
                 if (chans > 1) FloatVectorOperations::copy(out[1] + done, tmp.data() + len, len);
+                tsf_render_float(styleFont, tmp.data(), len, 0);
+                for (int c = 0; c < 2; ++c) for (auto& f : eqFilter[c]) f.processSamples(tmp.data() + c * len, len);
+                for (int c = 0; c < jmin(2, chans); ++c) FloatVectorOperations::add(out[c] + done, tmp.data() + c * len, len);
             }
             if (playing) wait -= len;
             done += len;
@@ -138,26 +165,51 @@ public:
             }
             vmidi[p].clear();
         }
+        bool faded = false;
+        if (fadeStep != 0.0f || fadeGain < 1.0f)
+            for (int i = 0; i < n; ++i) {
+                fadeGain = jlimit(0.0f, 1.0f, fadeGain + fadeStep);
+                for (int c = 0; c < chans; ++c) out[c][i] *= fadeGain;
+                if (fadeStep < 0 && fadeGain <= 0) faded = true;
+                if (fadeGain >= 1.0f && fadeStep > 0) fadeStep = 0;
+            }
+        if (faded) { stop(); fadeGain = 0.0f; }   // tetap senyap sampai dimainkan lagi
         for (int i = 0; i < n; ++i) { const int w = ringPos; ring[w] = 0.5f * (out[0][i] + out[chans > 1 ? 1 : 0][i]); ringPos = (w + 1) % 2048; }
     }
 
 private:
     CriticalSection lock;
-    tsf* font = nullptr;
+    tsf* font = nullptr;        // suara tangan (LEFT, RH 1, RH 2)
+    tsf* styleFont = nullptr;   // suara style (channel 1, 2, 9), hanya ini yang lewat EQ
+    tsf* synth(int ch) const { return ch == 1 || ch == 2 || ch == 9 ? styleFont : font; }
     double rate = 44100, wait = 0;
     int step = 0, bass = -1, sent[128];
     float vol[10] { 1, 1, 1, 0, 0, 1, 1, 1, 1, 1 };
     Array<int> chordOn, held;
     std::vector<float> tmp;
 
-    void note(int ch, int key, float vel) { if (vel > 0) energy[key % 12] = vel; if (font) tsf_channel_note_on(font, ch, key, vel); }
-    void off(int ch, int key) { if (font) tsf_channel_note_off(font, ch, key); }
+    void note(int ch, int key, float vel) { if (vel > 0) energy[key % 12] = vel; if (font) tsf_channel_note_on(synth(ch), ch, key, vel); }
+    void off(int ch, int key) { if (font) tsf_channel_note_off(synth(ch), ch, key); }
     void release() {
         if (bass >= 0) off(1, bass);
         for (int k : chordOn) off(2, k);
         chordOn.clearQuick(); bass = -1;
     }
+    void restoreLevel() { if (fadeGain <= 0.0f) { fadeGain = 1.0f; fadeStep = 0.0f; } }
+    bool control(const MidiMessage& m) {
+        int type = 0, number = 0; bool press = false;
+        if (m.isNoteOnOrOff()) { type = 0x90; number = m.getNoteNumber(); press = m.isNoteOn(); }
+        else if (m.isController()) { type = 0xb0; number = m.getControllerNumber(); press = m.getControllerValue() >= 64; }
+        else if (m.isProgramChange()) { type = 0xc0; number = m.getProgramChangeNumber(); press = true; }
+        else return false;
+        const int id = ((type | (m.getChannel() - 1)) << 8) | number;
+        const bool known = std::find(mapped.begin(), mapped.end(), id) != mapped.end();
+        if (press && (known || midiLearning)) { midiHits.push_back(id); return true; }
+        return known;
+    }
     void handle(const MidiMessage& m) {
+        if (control(m)) return;
+        if (m.isNoteOn()) restoreLevel();
         const int k = m.getNoteNumber();
         if (m.isNoteOn()) {
             down.set(k);
@@ -235,25 +287,33 @@ private:
     }
 };
 
+struct Skin { uint32 bg, panel, top, bottom, down, text, ink, mark, track; };
+static const Skin skins[] = {
+    { 0xffb9b9b9, 0xffa6a6a6, 0xfff2f2f2, 0xffaeaeae, 0xffa8a8a8, 0xff111111, 0xff111111, 0xff3c3c3c, 0xff2e2e2e },   // silver
+    { 0xff55585c, 0xff6b6f74, 0xffb4b8bd, 0xff787c82, 0xff6e7278, 0xff0c0c0c, 0xffffffff, 0xffe4e4e4, 0xff2a2a2a },   // abu-abu
+    { 0xff0b0b0b, 0xff1d1d1d, 0xff4a4a4a, 0xff222222, 0xff141414, 0xfff2f2f2, 0xfff2f2f2, 0xffbdbdbd, 0xff666666 } }; // hitam
+static int skinNo = 0;
+static const Skin& skin() { return skins[skinNo]; }
+
 struct Silver : LookAndFeel_V4 {
     void drawButtonBackground(Graphics& g, Button& b, const Colour&, bool, bool down) override {
         auto r = b.getLocalBounds().toFloat().reduced(1.5f);
-        g.setGradientFill(ColourGradient(Colour(down ? 0xffa8a8a8 : 0xfff2f2f2), 0, 0, Colour(0xffaeaeae), 0, r.getBottom(), false));
+        const Skin& k = b.getProperties().contains("skin") ? skins[(int) b.getProperties()["skin"]] : skin();
+        g.setGradientFill(ColourGradient(Colour(down ? k.down : k.top), 0, 0, Colour(k.bottom), 0, r.getBottom(), false));
         g.fillRoundedRectangle(r, 5);
         if (b.getProperties().contains("lamp")) { g.setColour(b.getToggleState() ? Colour(0xff1470ff) : Colour(0xffe01818)); g.fillEllipse(8, r.getCentreY() - 7, 14, 14); }
         g.setColour(Colour(b.getToggleState() ? 0xff1e88ff : 0xff6e6e6e));
         g.drawRoundedRectangle(r, 5, b.getToggleState() ? 3.0f : 1.0f);
     }
     void drawButtonText(Graphics& g, TextButton& b, bool, bool) override {
-        g.setColour(Colour(0xff111111)); g.setFont(FontOptions(17.0f));
+        g.setColour(Colour(b.getProperties().contains("skin") ? skins[(int) b.getProperties()["skin"]].text : skin().text)); g.setFont(FontOptions(17.0f));
         g.drawFittedText(b.getButtonText(), b.getLocalBounds().reduced(3), Justification::centred, 2);
     }
     void drawLinearSlider(Graphics& g, int x, int y, int w, int h, float pos, float lo, float hi,
                           const Slider::SliderStyle st, Slider& s) override {
         if (!s.isVertical()) { LookAndFeel_V4::drawLinearSlider(g, x, y, w, h, pos, lo, hi, st, s); return; }
         const float cx = x + w * 0.42f, capW = jmin(52.0f, w * 0.5f), capH = jmin(64.0f, h * 0.3f);
-        g.setColour(Colours::white); g.fillRoundedRectangle(s.getLocalBounds().toFloat(), 6);
-        g.setColour(Colour(0xffa8a8a8)); g.setFont(Font(FontOptions(12.0f)));
+        g.setColour(Colour(skin().mark)); g.setFont(Font(FontOptions(12.0f)));
         for (int v : { 10, 5, 0, -5, -10, -20, -26 }) {
             const float ty = s.getPositionOfValue(v), th = v == 0 ? 5.0f : 2.0f;
             g.fillRect(cx - capW * 0.5f, ty - th / 2, capW * 0.36f, th); g.fillRect(cx + capW * 0.14f, ty - th / 2, capW * 0.36f, th);
@@ -261,7 +321,7 @@ struct Silver : LookAndFeel_V4 {
         }
         for (float dy = s.getPositionOfValue(5) + 5; dy < s.getPositionOfValue(-5) - 4; dy += 6)
             for (float dx = 0; dx < capW * 0.34f; dx += 8) { const float o = (int) (dy / 6) % 2 ? 4.0f : 0.0f; g.fillRect(cx - capW * 0.5f + dx + o, dy, 3.0f, 3.0f); g.fillRect(cx + capW * 0.16f + dx + o, dy, 3.0f, 3.0f); }
-        g.setColour(Colour(0xff2e2e2e)); g.fillRoundedRectangle(cx - 6, y - 8.0f, 12, h + 16.0f, 6);
+        g.setColour(Colour(skin().track)); g.fillRoundedRectangle(cx - 6, y - 8.0f, 12, h + 16.0f, 6);
         const Rectangle<float> cap(cx - capW / 2, pos - capH / 2, capW, capH);
         g.setColour(Colours::black.withAlpha(0.3f)); g.fillRoundedRectangle(cap.translated(5, 4), 4);
         ColourGradient grad(Colour(0xff999999), 0, cap.getY(), Colour(0xff222222), 0, cap.getBottom(), false);
@@ -269,6 +329,7 @@ struct Silver : LookAndFeel_V4 {
         g.setGradientFill(grad); g.fillRoundedRectangle(cap, 4);
         g.setColour(Colours::black); for (float k : { 0.18f, 0.3f, 0.68f }) g.fillRect(cap.getX(), cap.getY() + capH * k, capW, 1.5f);
         g.setColour(Colour(0xffdddddd)); g.fillRect(cap.getX(), pos - 1.5f, capW, 3.0f);
+        g.setColour(Colour(skin().mark).withAlpha(0.6f)); g.drawRoundedRectangle(cap, 4, 1.0f);
     }
 };
 
@@ -356,7 +417,7 @@ struct IconButton : TextButton {
     void paintButton(Graphics& g, bool over, bool down) override {
         getLookAndFeel().drawButtonBackground(g, *this, Colours::grey, over, down);
         const auto a = getLocalBounds().toFloat().withSizeKeepingCentre(18.0f, 18.0f);
-        g.setColour(Colour(0xff111111));
+        g.setColour(Colour(skin().text));
         Path p;
         if (icon == 0) p.addTriangle(a.getRight(), a.getY(), a.getRight(), a.getBottom(), a.getX(), a.getCentreY());
         if (icon == 1) p.addTriangle(a.getX(), a.getY(), a.getX(), a.getBottom(), a.getRight(), a.getCentreY());
@@ -364,21 +425,34 @@ struct IconButton : TextButton {
         p.startNewSubPath(a.getTopLeft()); p.lineTo(a.getRight() - 4, a.getY()); p.lineTo(a.getRight(), a.getY() + 4);
         p.lineTo(a.getBottomRight()); p.lineTo(a.getBottomLeft()); p.closeSubPath();
         g.fillPath(p);
-        g.setColour(Colours::white); g.fillRect(a.getX() + 4, a.getY() + 10, 10.0f, 8.0f);
+        g.setColour(Colour(skin().bottom)); g.fillRect(a.getX() + 4, a.getY() + 10, 10.0f, 8.0f);
         g.fillRect(a.getX() + 4, a.getY(), 9.0f, 6.0f);
-        g.setColour(Colour(0xff111111)); g.fillRect(a.getX() + 9, a.getY() + 1, 2.5f, 4.0f);
+        g.setColour(Colour(skin().text)); g.fillRect(a.getX() + 9, a.getY() + 1, 2.5f, 4.0f);
     }
 };
 
 struct Sheet : Component { void paint(Graphics& g) override { g.fillAll(Colour(0xff303030)); } };
 
+struct LearnBox : Component {
+    String title;
+    void paint(Graphics& g) override {
+        g.setColour(Colour(skin().panel)); g.fillRoundedRectangle(getLocalBounds().toFloat(), 8);
+        g.setColour(Colour(0xff1e88ff)); g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(1), 8, 2);
+        g.setColour(Colour(skin().ink)); g.setFont(FontOptions(18.0f, Font::bold));
+        g.drawText(title, 14, 8, getWidth() - 300, 34, Justification::left);
+    }
+};
+
 struct Canvas : Component, private Timer {
     Engine& e; AudioDeviceManager& dm;
     Canvas(Engine& en, AudioDeviceManager& d) : e(en), dm(d) {
         setSize(1900, 912);
+        setWantsKeyboardFocus(true);
+        skinNo = jlimit(0, 2, file("PCASkin.txt").loadFileAsString().getIntValue());
+        loadMap(false); loadMap(true);
         page = false;
         btn("FILE", { 8, 2, 90, 34 }, [this] { fileMenu(); });
-        btn("MIDI LEARN", { 1728, 2, 100, 34 }, [this] { soon(); });
+        btn("MIDI LEARN", { 1728, 2, 100, 34 }, [this] { openLearn(true); });
         btn("STYLE", { 16, 50, 450, 32 }, [] {});
         const char* cats[] = { "Pop", "Dangdut", "Jazz", "Latin", "Rock", "Gamelan" };
         for (int i = 0; i < 6; ++i) btn(cats[i], { 16, 83 + i * 28, 170, 26 }, [this] { soon(); });
@@ -394,21 +468,39 @@ struct Canvas : Component, private Timer {
         const char* parts3[] = { "LEFT", "RH 1", "RH 2" };
         for (int i = 0; i < 3; ++i) partB[i] = btn(parts3[i], { 1564 + i * 111, 316, 108, 44 }, [this, i] { if (!ModifierKeys::currentModifiers.isPopupMenu()) e.power(i, !e.on[i]); });
         for (int i = 0; i < 3; ++i) { partB[i]->getProperties().set("lamp", true); partB[i]->addMouseListener(this, false); partB[i]->setTriggeredOnMouseDown(true); }
-        auto* sp = slider({ 100, 396, 900, 36 }, false);
+        auto* sp = slider({ 226, 396, 786, 36 }, false);
         sp->setRange(36, 84, 1); sp->setValue(e.split.load());
         sp->onValueChange = [this, sp] { e.split = (int) sp->getValue(); };
         acmp = btn("ACMP", { 16, 462, 52, 56 }, [this] { e.acmp = !e.acmp; });
         syncA = btn("SYNC START", { 72, 462, 100, 56 }, [this] { e.syncStart = !e.syncStart; });
         syncB = btn("SYNC STOP", { 176, 462, 100, 56 }, [this] { e.syncStop = !e.syncStop; });
         play = btn("PLAY", { 280, 462, 54, 56 }, [this] { e.start(); });
-        btn("STOP", { 338, 462, 54, 56 }, [this] { e.stop(); });
+        stopB = btn("STOP", { 338, 462, 54, 56 }, [this] { e.stop(); });
         auto step = [this](int x, std::function<void(int)> f) {
             btn("-", { x, 462, 32, 56 }, [f] { f(-1); }); btn("+", { x + 36, 462, 32, 56 }, [f] { f(1); }); };
         step(466, [this](int v) { e.trans = jlimit(-12, 12, e.trans + v); });
         step(590, [this](int v) { e.oct = jlimit(-2, 2, e.oct + v); });
         step(760, [this](int v) { e.tempo = jlimit(40, 240, e.tempo + v); });
-        btn("RESET TEMPO", { 836, 462, 110, 56 }, [this] { e.tempo = 110; });
-        btn("PANIC", { 952, 462, 62, 56 }, [this] { e.panic(); });
+        resetT = btn("RESET TEMPO", { 836, 462, 110, 56 }, [this] { e.tempo = 110; });
+        panicB = btn("PANIC", { 952, 462, 62, 56 }, [this] { e.panic(); });
+        btn("FADE IN", { 16, 524, 104, 40 }, [this] { e.fadeIn(); });
+        btn("FADE OUT", { 124, 524, 104, 40 }, [this] { e.fadeOut(); });
+        const int padKeys[] = { 49, 39, 54, 56 };   // crash, clap, tamborin, cowbell
+        for (int i = 0; i < 4; ++i) btn("PAD " + String(i + 1), { 280 + i * 94, 524, 90, 40 }, [this, k = padKeys[i]] { e.pad(k); });
+        btn("PC LEARN", { 1620, 2, 100, 34 }, [this] { openLearn(false); });
+        const char* skinNames[] = { "SILVER", "ABU-ABU", "HITAM" };
+        for (int i = 0; i < 3; ++i) {
+            skinB[i] = btn(skinNames[i], { 1796, 606 + i * 62, 96, 54 }, [this, i] { skinNo = i; file("PCASkin.txt").replaceWithText(String(i)); applySkin(); });
+            skinB[i]->getProperties().set("skin", i);
+        }
+        StringArray eqSaved; eqSaved.addLines(file("PCAEq6.txt").loadFileAsString());
+        for (int i = 0; i < 6; ++i) {
+            const float db = eqSaved[i].getFloatValue();
+            eqF[i] = fader({ 16 + i * 75, 632, 73, 158 }, -1, db); e.setEq(i, db);
+            eqF[i]->onValueChange = [this, i] { e.setEq(i, (float) eqF[i]->getValue());
+                StringArray v; for (auto* f : eqF) v.add(String(f->getValue()));
+                file("PCAEq6.txt").replaceWithText(v.joinIntoString("\n")); };
+        }
         saveB = btn("SAVE", { 1529, 534, 80, 28 }, [this] { saving = !saving; });
         bankSet = jlimit(0, numBankSets - 1, file("PCABankSet.txt").loadFileAsString().getIntValue());
         bankTitle = add(new Label(), { 1050, 374, 290, 28 });
@@ -438,7 +530,7 @@ struct Canvas : Component, private Timer {
             for (int p = 0; p < 3; ++p) if (e.vst[p]) m.addItem(String(n[p]) + ": " + e.vst[p]->getName(), [this, p] { editVst(p); });
             if (m.getNumItems() == 0) message = "Pilih VST dulu"; else m.showMenuAsync({}); });
         for (int i = 0; i < 8; ++i) {
-            const int x = 100 + i * 237, ch = i == 1 ? 1 : i == 2 ? 2 : i == 7 ? 9 : -1;
+            const int x = 510 + i * 162, ch = i == 1 ? 1 : i == 2 ? 2 : i == 7 ? 9 : -1;
             btn("S", { x, 600, 24, 24 }, [this] { soon(); });
             auto* m = btn("M", { x + 30, 600, 24, 24 }, [] {});
             auto* f = fader({ x - 30, 632, 120, 158 }, ch, 0);
@@ -452,7 +544,7 @@ struct Canvas : Component, private Timer {
             "Fill 1", "Fill 2", "Fill 3", "Fill 4", "Break", "Ending 1", "Ending 2", "Ending 3", "Ending 4" };
         for (int i = 0; i < 25; ++i) {
             const int s = i == 0 ? Intro : i == 8 ? MainA : i == 9 ? MainB : i == 16 ? Fill : i == 21 ? Ending : -1;
-            auto* b = btn(parts[i], { 10 + i * 76, 804, 74, 102 }, [this, s] {
+            auto* b = partsB[i] = btn(parts[i], { 10 + i * 1888 / 25, 804, 73, 102 }, [this, s] {
                 if (s < 0) soon(); else if (e.playing) e.pending = s; else e.section = s; });
             if (s >= 0) secBtn[s] = b;
         }
@@ -480,6 +572,7 @@ struct Canvas : Component, private Timer {
         ghost.setInterceptsMouseClicks(false, false); ghost.setColour(Label::backgroundColourId, Colours::black.withAlpha(0.8f)); ghost.setColour(Label::textColourId, Colours::white);
         addChildComponent(ghost);
         preload();
+        applySkin();
         show(false);
         startTimerHz(30);
     }
@@ -488,8 +581,8 @@ struct Canvas : Component, private Timer {
         for (int i = 0; i < 3; ++i) if (ev.eventComponent == partB[i] && ev.mods.isPopupMenu()) pickInstrument(i);
     }
     void paint(Graphics& g) override {
-        g.fillAll(Colour(0xffb9b9b9));
-        g.setColour(Colour(0xff111111)); g.setFont(FontOptions(24.0f, Font::bold));
+        g.fillAll(Colour(skin().bg));
+        g.setColour(Colour(skin().ink)); g.setFont(FontOptions(24.0f, Font::bold));
         g.drawText(creator ? "STYLE CREATOR" : "V A   A R R A N G E R", 650, 0, 600, 40, Justification::centred);
         g.setFont(FontOptions(17.0f));
         if (creator) {
@@ -499,8 +592,9 @@ struct Canvas : Component, private Timer {
             return;
         }
         const Rectangle<int> panels[] = { { 10, 44, 462, 320 }, { 1556, 44, 342, 320 }, { 10, 372, 1012, 196 },
-                                          { 1040, 372, 868, 196 }, { 10, 574, 1888, 224 } };
-        g.setColour(Colour(0xffa6a6a6));
+                                          { 1040, 372, 868, 196 }, { 10, 574, 460, 224 },
+                                          { 478, 574, 1304, 224 }, { 1790, 574, 108, 224 } };
+        g.setColour(Colour(skin().panel));
         for (auto& r : panels) g.fillRoundedRectangle(r.toFloat(), 6);
         g.setGradientFill(ColourGradient(Colour::fromHSV(hue, 0.85f, 0.2f, 1.0f), 490, 44, Colour::fromHSV(hue + 0.12f, 0.6f, 0.75f, 1.0f), 1536, 326, false));
         g.fillRect(490, 44, 1046, 282);
@@ -515,21 +609,45 @@ struct Canvas : Component, private Timer {
         g.setColour(Colour(0xff43201c)); g.fillRect(490, 326, 1046, 38);
         g.setColour(Colours::white);
         g.drawText(info, 500, 334, 1020, 24, Justification::left);
-        g.setColour(Colour(0xff111111));
-        g.drawText("SPLIT " + MidiMessage::getMidiNoteName(e.split, true, true, 4), 14, 402, 80, 24, Justification::left);
+        g.setColour(Colours::white); g.fillRoundedRectangle(16.0f, 382.0f, 200.0f, 64.0f, 8.0f);
+        g.setColour(Colour(0xff1e88ff)); g.drawRoundedRectangle(16.0f, 382.0f, 200.0f, 64.0f, 8.0f, 3.0f);
+        g.setColour(Colour(0xff111111)); g.setFont(FontOptions(19.0f, Font::bold));
+        g.drawText("SPLIT POINT", 16, 388, 200, 24, Justification::centred);
+        g.setFont(FontOptions(26.0f, Font::bold));
+        g.drawText(MidiMessage::getMidiNoteName(e.split, true, true, 4), 16, 414, 200, 28, Justification::centred);
+        g.setFont(FontOptions(17.0f)); g.setColour(Colour(skin().ink));
         g.drawText("TRANS " + String(e.trans.load()), 396, 478, 70, 24, Justification::centred);
         g.drawText("OCT " + String(e.oct.load()), 524, 478, 62, 24, Justification::centred);
         g.drawText("TEMPO " + String(e.tempo.load()), 660, 478, 98, 24, Justification::centred);
-        g.drawText("MIDI: " + String(MidiInput::getAvailableDevices().size()) + " input", 1500, 6, 220, 26, Justification::right);
+        g.drawText("MIDI: " + String(MidiInput::getAvailableDevices().size()) + " input", 1390, 6, 220, 26, Justification::right);
         const char* mx[] = { "Rhythm", "Bass", "Chord 1", "Chord 2", "Pad", "Phrase 1", "Phrase 2", "Drums" };
-        for (int i = 0; i < 8; ++i) g.drawText(mx[i], 67 + i * 237, 578, 120, 22, Justification::centred);
-        g.setColour(Colours::black); g.drawText("BANK MEMORIES", 1390, 374, 212, 28, Justification::centred);
+        for (int i = 0; i < 8; ++i) g.drawText(mx[i], 480 + i * 162, 578, 120, 22, Justification::centred);
+        g.drawText("BANK MEMORIES", 1390, 374, 212, 28, Justification::centred);
+        g.drawText("SKIN", 1790, 578, 108, 22, Justification::centred);
+        g.drawText("EQ STYLE", 10, 578, 460, 22, Justification::centred);
+        const char* bandName[] = { "60", "150", "400", "1K", "3.5K", "10K" };
+        for (int i = 0; i < 6; ++i) g.drawText(bandName[i], 16 + i * 75, 602, 73, 22, Justification::centred);
+    }
+
+    bool keyPressed(const KeyPress& k) override {
+        if (learnBox && learnMidi == false && waiting >= 0) {
+            if (k.getKeyCode() != KeyPress::escapeKey) assign(false, waiting, k.getKeyCode());
+            waiting = -1; refreshLearn(); return true;
+        }
+        if (k.getKeyCode() == KeyPress::escapeKey && learnBox) { closeLearn(); return true; }
+        if (learnBox || creator) return false;
+        for (int a = 0; a < numActions; ++a) if (pcMap[a] != 0 && pcMap[a] == k.getKeyCode()) { perform(a); return true; }
+        return false;
     }
 
 private:
     SplitKeys keyboard { e };
     TextButton* bankB[16] {}; Label* nameBox = nullptr; Label ghost; int current = 0;
-    static constexpr int numBankSets = 32, numBars = 40;
+    static constexpr int numBankSets = 32, numBars = 40, numActions = 47;
+    TextButton *resetT, *stopB, *panicB, *partsB[25] {}, *skinB[3] {};
+    Slider* eqF[6] {};
+    int pcMap[numActions] {}, midiMap[numActions] {}, waiting = -1; bool learnMidi = false;
+    std::unique_ptr<LearnBox> learnBox; OwnedArray<TextButton> learnButtons;
     Label* bankTitle = nullptr; int bankSet = 0, listPart = -1;
     Slider* faders[3] {}; TextButton* partB[3] {}; 
     int inst[3] { -1, -1, -1 };
@@ -548,8 +666,85 @@ private:
     bool page = false, creator = false, saving = false;
     int shown = -1;
 
+    void applySkin() {
+        for (int i = 0; i < 3; ++i) skinB[i]->setToggleState(i == skinNo, dontSendNotification);
+        for (auto& row : grid) for (auto* t : row) if (t) for (int id : { ToggleButton::tickColourId, ToggleButton::tickDisabledColourId }) t->setColour(id, Colour(skin().ink));
+        for (auto* w : widgets) if (auto* sl = dynamic_cast<Slider*>(w)) sl->setColour(Slider::backgroundColourId, Colour(skin().track));
+        repaint();
+    }
+    // Aksi 0-15 = bank, 16-17 = tempo (PC learn); 18-46 = kontrol style (MIDI learn)
+    static String actionName(int a) {
+        if (a < 16) return "Bank " + String(a + 1);
+        const char* n[] = { "Tempo -", "Tempo +", "Intro 1", "Intro 2", "Intro 3", "Intro 4", "Intro 5", "Intro 6",
+            "Variation 1", "Variation 2", "Variation 3", "Variation 4", "Variation 5", "Variation 6", "Variation 7", "Variation 8",
+            "Fill In 1", "Fill In 2", "Fill In 3", "Fill In 4", "Break", "Ending 1", "Ending 2", "Ending 3",
+            "Sync Start", "Sync Stop", "Start", "Reset Tempo", "ACMP", "Stop", "MIDI Panic" };
+        return n[a - 16];
+    }
+    void perform(int a) {
+        if (a < 16) { select(a); bank(a); return; }
+        if (a < 18) { e.tempo = jlimit(40, 240, e.tempo + (a == 16 ? -1 : 1)); return; }
+        TextButton* target = nullptr;
+        if (a < 24) target = partsB[a - 18];                  // Intro 1-6
+        else if (a < 37) target = partsB[8 + a - 24];         // Var 1-8, Fill 1-4, Break
+        else if (a < 40) target = partsB[21 + a - 37];        // Ending 1-3
+        else { TextButton* t[] = { syncA, syncB, play, resetT, acmp, stopB, panicB }; target = t[a - 40]; }
+        if (target && target->onClick) target->onClick();
+    }
+    static File mapFile(bool midi) { return file(midi ? "PCAMidiMap.txt" : "PCAPcKeys.txt"); }
+    void loadMap(bool midi) {
+        StringArray v; v.addLines(mapFile(midi).loadFileAsString());
+        for (int a = 0; a < numActions; ++a) (midi ? midiMap : pcMap)[a] = v[a].getIntValue();
+        if (midi) listen();
+    }
+    void listen() { e.listen(std::vector<int>(midiMap, midiMap + numActions), learnBox && learnMidi && waiting >= 0); }
+    void assign(bool midi, int action, int code) {
+        auto* map = midi ? midiMap : pcMap;
+        for (int a = 0; a < numActions; ++a) if (code != 0 && map[a] == code) map[a] = 0;   // satu tombol, satu fungsi
+        map[action] = code;
+        StringArray v; for (int a = 0; a < numActions; ++a) v.add(String(map[a]));
+        mapFile(midi).replaceWithText(v.joinIntoString("\n"));
+    }
+    static String codeName(bool midi, int code) {
+        if (code == 0) return "-";
+        if (!midi) return KeyPress(code).getTextDescription().toUpperCase();
+        const int type = (code >> 8) & 0xf0, ch = ((code >> 8) & 0x0f) + 1;
+        return String(type == 0x90 ? "Note " : type == 0xb0 ? "CC " : "PC ") + String(code & 0xff) + " (ch " + String(ch) + ")";
+    }
+    void refreshLearn() {
+        const int first = learnMidi ? 18 : 0;
+        for (int i = 0; i < learnButtons.size() - 2; ++i) {
+            const int a = first + i;
+            learnButtons[i]->setButtonText(actionName(a) + "\n" + (a == waiting ? String(learnMidi ? "tekan di controller..." : "tekan tombol...") : codeName(learnMidi, (learnMidi ? midiMap : pcMap)[a])));
+            learnButtons[i]->setToggleState(a == waiting, dontSendNotification);
+        }
+        listen();
+    }
+    void closeLearn() { learnButtons.clear(); learnBox.reset(); waiting = -1; listen(); }
+    void openLearn(bool midi) {
+        const bool same = learnBox && learnMidi == midi;
+        closeLearn(); list.reset();
+        if (same) return;
+        learnMidi = midi;
+        const int first = midi ? 18 : 0, count = midi ? numActions - 18 : 18, rows = (count + 5) / 6;
+        learnBox = std::make_unique<LearnBox>();
+        learnBox->title = midi ? "MIDI LEARN  (klik kanan = hapus)" : "PC LEARN  (klik kanan = hapus)";
+        addAndMakeVisible(*learnBox);
+        learnBox->setBounds(470, 44, 960, 56 + rows * 62);
+        auto make = [this](const String& text, Rectangle<int> r) {
+            auto* b = learnButtons.add(new TextButton(text)); b->setWantsKeyboardFocus(false); b->setMouseClickGrabsKeyboardFocus(false);
+            learnBox->addAndMakeVisible(b); b->setBounds(r); return b;
+        };
+        for (int i = 0; i < count; ++i) make({}, { 12 + (i % 6) * 157, 48 + (i / 6) * 62, 152, 58 })->onClick = [this, a = first + i] {
+            if (ModifierKeys::currentModifiers.isPopupMenu()) { assign(learnMidi, a, 0); waiting = -1; }
+            else waiting = waiting == a ? -1 : a;
+            grabKeyboardFocus(); refreshLearn(); };
+        make("HAPUS SEMUA", { 690, 8, 140, 34 })->onClick = [this, first, count] { for (int i = 0; i < count; ++i) assign(learnMidi, first + i, 0); waiting = -1; refreshLearn(); };
+        make("TUTUP", { 838, 8, 110, 34 })->onClick = [this] { MessageManager::callAsync([safe = Component::SafePointer<Canvas>(this)] { if (safe) safe->closeLearn(); }); };
+        grabKeyboardFocus(); refreshLearn();
+    }
     template <class T> T* add(T* c, Rectangle<int> r) {
-        widgets.add(c); (page ? pageB : pageA).add(c); addAndMakeVisible(c); c->setBounds(r); return c;
+        widgets.add(c); (page ? pageB : pageA).add(c); c->setWantsKeyboardFocus(false); c->setMouseClickGrabsKeyboardFocus(false); addAndMakeVisible(c); c->setBounds(r); return c;
     }
     TextButton* btn(const String& t, Rectangle<int> r, std::function<void()> f) {
         auto* b = add(new TextButton(t), r); b->onClick = f; return b;
@@ -565,7 +760,7 @@ private:
         return f;
     }
     void show(bool c) {
-        creator = c; list.reset();
+        creator = c; list.reset(); closeLearn();
         for (auto* w : pageA) w->setVisible(!c);
         for (auto* w : pageB) w->setVisible(c);
         repaint();
@@ -763,7 +958,7 @@ private:
         for (int b = 0; b < 16; ++b) bankB[b]->setToggleState(b == i, dontSendNotification);
         nameBox->setText(nameFile(i).loadFileAsString(), dontSendNotification);
     }
-    void toggleList() { if (list) list.reset(); else openList(1, { 12, 44, 458, 340 }); }
+    void toggleList() { if (list) list.reset(); else openList(1, { 1050, 566, 360, 340 }); }
     void openList(int part, Rectangle<int> area) {
         listPart = part;
         const int width = area.getWidth() - 18;
@@ -850,6 +1045,11 @@ private:
                 for (int n = 0; n < 16; ++n) grid[r][n]->setToggleState(e.drum[v][r][n], dontSendNotification);
         }
         spectrum();
+        if (isShowing() && Component::getCurrentlyFocusedComponent() == nullptr && Process::isForegroundProcess()) grabKeyboardFocus();
+        for (int code : e.takeHits()) {
+            if (learnBox && learnMidi && waiting >= 0) { assign(true, waiting, code); waiting = -1; refreshLearn(); }
+            else for (int a = 18; a < numActions; ++a) if (midiMap[a] == code) { perform(a); break; }
+        }
         for (int p = 0; p < 3; ++p) if (editor[p]) {
             const String cc = e.exprCC[p] < 0 ? String("-") : String(e.exprCC[p].load());
             editor[p]->learn.setButtonText(e.learning[p] ? String("Gerakkan expression...") : locked[p] ? "Expression CC " + cc + " TERKUNCI (Shift+klik: ubah)" : "MIDI LEARN Expression (CC " + cc + ")");
