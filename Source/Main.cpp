@@ -431,6 +431,27 @@ struct IconButton : TextButton {
     }
 };
 
+// Tombol STYLE ELEMENT: label di atas, lampu LED di bawah
+struct LampButton : TextButton {
+    Colour lamp, lit;
+    LampButton(const String& t, Colour off, Colour on) : TextButton(t), lamp(off), lit(on) {}
+    void paintButton(Graphics& g, bool over, bool down) override {
+        const bool active = getToggleState() || down;
+        const float w = (float) getWidth(), h = (float) getHeight();
+        g.setColour(Colours::white.withAlpha(over ? 1.0f : 0.85f)); g.setFont(FontOptions(14.0f, Font::bold));
+        g.drawText(getButtonText(), 0, 0, getWidth(), 20, Justification::centred);
+        const Rectangle<float> box(3.0f, 24.0f, w - 6.0f, h - 25.0f);
+        g.setGradientFill(ColourGradient(Colour(0xff4a5064), 0, box.getY(), Colour(0xff1a1d27), 0, box.getBottom(), false));
+        g.fillRoundedRectangle(box, 5.0f);
+        g.setColour(Colour(0xff0c0e14)); g.drawRoundedRectangle(box, 5.0f, 1.5f);
+        const Colour c = active ? lit : lamp.darker(0.35f);
+        const auto led = box.withSizeKeepingCentre(box.getWidth() - 18.0f, 14.0f);
+        g.setColour(c.withAlpha(active ? 0.45f : 0.15f)); g.fillRoundedRectangle(led.expanded(6.0f), 8.0f);
+        g.setColour(c); g.fillRoundedRectangle(led, 4.0f);
+        g.setColour(Colours::white.withAlpha(active ? 0.75f : 0.25f)); g.fillRoundedRectangle(led.reduced(6.0f, 4.0f), 3.0f);
+    }
+};
+
 struct Sheet : Component { void paint(Graphics& g) override { g.fillAll(Colour(0xff303030)); } };
 
 struct LearnBox : Component {
@@ -500,19 +521,14 @@ struct Canvas : Component, private Timer {
         const int padKeys[] = { 49, 39, 54, 56 };   // crash, clap, tamborin, cowbell
         for (int i = 0; i < 4; ++i) btn("PAD " + String(i + 1), { 280 + i * 94, 524, 90, 40 }, [this, k = padKeys[i]] { e.pad(k); });
         btn("PC LEARN", { 1620, 2, 100, 34 }, [this] { openLearn(false); });
-        eqBtn = btn("EQ", { 878, 46, 68, 28 }, [this] { togglePop(eqPanel); });
-        skinBtn = btn("SKIN", { 954, 46, 68, 28 }, [this] { togglePop(skinPanel); });
+        eqBtn = btn("EQ", { 496, 50, 68, 28 }, [this] { togglePop(eqPanel); });
         eqPanel.title = "EQ STYLE"; eqPanel.marks = { "60", "150", "400", "1K", "3.5K", "10K" };
-        skinPanel.title = "SKIN";
-        addChildComponent(eqPanel); eqPanel.setBounds(744, 78, 412, 204);
-        addChildComponent(skinPanel); skinPanel.setBounds(892, 78, 116, 192);
+        addChildComponent(eqPanel); eqPanel.setBounds(496, 82, 412, 204);
         const char* skinNames[] = { "SILVER", "ABU-ABU", "HITAM" };
         for (int i = 0; i < 3; ++i) {
-            skinB[i] = popSkins.add(new TextButton(skinNames[i]));
-            skinB[i]->setWantsKeyboardFocus(false); skinB[i]->setMouseClickGrabsKeyboardFocus(false);
-            skinB[i]->onClick = [this, i] { skinNo = i; file("PCASkin.txt").replaceWithText(String(i)); applySkin(); closePops(); };
+            skinB[i] = btn(skinNames[i], { 1290 + i * 80, 50, 76, 28 }, [this, i] {
+                skinNo = i; file("PCASkin.txt").replaceWithText(String(i)); applySkin(); closePops(); });
             skinB[i]->getProperties().set("skin", i);
-            skinPanel.addAndMakeVisible(skinB[i]); skinB[i]->setBounds(8, 28 + i * 53, 100, 50);
         }
         StringArray eqSaved; eqSaved.addLines(file("PCAEq6.txt").loadFileAsString());
         for (int i = 0; i < 6; ++i) {
@@ -564,13 +580,15 @@ struct Canvas : Component, private Timer {
                 m->setToggleState(!m->getToggleState(), dontSendNotification);
                 e.setVolume(ch, m->getToggleState() ? -26.0f : (float) f->getValue()); };
         }
-        const char* parts[] = { "Intro 1", "Intro 2", "Intro 3", "Intro 4", "Intro 5", "Intro 6", "Intro 7", "Intro 8",
-            "Var 1", "Var 2", "Var 3", "Var 4", "Var 5", "Var 6", "Var 7", "Var 8",
-            "Fill 1", "Fill 2", "Fill 3", "Fill 4", "Break", "Ending 1", "Ending 2", "Ending 3", "Ending 4" };
+        const char* parts[] = { "INTRO 1", "INTRO 2", "INTRO 3", "INTRO 4", "INTRO 5", "INTRO 6", "INTRO 7", "INTRO 8",
+            "VAR 1", "VAR 2", "VAR 3", "VAR 4", "VAR 5", "VAR 6", "VAR 7", "VAR 8",
+            "FILL 1", "FILL 2", "FILL 3", "FILL 4", "BREAK", "END 1", "END 2", "END 3", "END 4" };
         for (int i = 0; i < 25; ++i) {
             const int s = i == 0 ? Intro : i == 8 ? MainA : i == 9 ? MainB : i == 16 ? Fill : i == 21 ? Ending : -1;
-            auto* b = partsB[i] = btn(parts[i], { 10 + i * 1888 / 25, 804, 73, 102 }, [this, s] {
-                if (s < 0) soon(); else if (e.playing) e.pending = s; else e.section = s; });
+            const uint32 off = i < 8 ? 0xff27c4e8 : i < 16 ? 0xff3f63d8 : i < 20 ? 0xff8fd11f : i == 20 ? 0xffd43fc4 : 0xffd9d9e4;
+            const uint32 on = i < 8 ? 0xff6cf0ff : i < 16 ? 0xffffe63a : i < 20 ? 0xffc6ff45 : i == 20 ? 0xffff6cf0 : 0xffffffff;
+            auto* b = partsB[i] = add(new LampButton(parts[i], Colour(off), Colour(on)), { 10 + i * 1888 / 25, 824, 73, 66 });
+            b->onClick = [this, s] { if (s < 0) soon(); else if (e.playing) e.pending = s; else e.section = s; };
             if (s >= 0) secBtn[s] = b;
         }
         page = true;
@@ -612,6 +630,7 @@ struct Canvas : Component, private Timer {
     }
     void paint(Graphics& g) override {
         g.fillAll(Colour(skin().bg));
+        if (!creator) drawStrip(g);
         g.setColour(Colour(skin().ink)); g.setFont(FontOptions(24.0f, Font::bold));
         if (creator) g.drawText("STYLE CREATOR", 650, 0, 600, 40, Justification::centred);
         else drawTitle(g);
@@ -673,8 +692,8 @@ private:
     TextButton *resetT, *stopB, *panicB, *partsB[25] {}, *skinB[3] {};
     Slider* eqF[6] {};
     static constexpr int numFolders = 6, maxSubs = 8;
-    TextButton *folderB[numFolders] {}, *subB[maxSubs] {}, *styleB[16] {}, *eqBtn = nullptr, *skinBtn = nullptr;
-    PopPanel eqPanel, skinPanel; OwnedArray<Slider> popEq; OwnedArray<TextButton> popSkins;
+    TextButton *folderB[numFolders] {}, *subB[maxSubs] {}, *styleB[16] {}, *eqBtn = nullptr;
+    PopPanel eqPanel; OwnedArray<Slider> popEq;
     int cat = 0, sub = 0; File styleDir;
     int pcMap[numActions] {}, midiMap[numActions] {}, waiting = -1; bool learnMidi = false;
     std::unique_ptr<LearnBox> learnBox; OwnedArray<TextButton> learnButtons;
@@ -878,15 +897,23 @@ private:
         styleDir = currentDir(); useStyle(styleB[i]->getButtonText()); hue = i / 16.0f; refreshStyles();
     }
     void closePops() {
-        eqPanel.setVisible(false); skinPanel.setVisible(false);
+        eqPanel.setVisible(false);
         if (eqBtn) eqBtn->setToggleState(false, dontSendNotification);
-        if (skinBtn) skinBtn->setToggleState(false, dontSendNotification);
     }
     void togglePop(PopPanel& p) {
         const bool open = !p.isVisible();
         closePops(); list.reset(); closeLearn();
         p.setVisible(open); if (open) p.toFront(false);
-        (&p == &eqPanel ? eqBtn : skinBtn)->setToggleState(open, dontSendNotification);
+        eqBtn->setToggleState(open, dontSendNotification);
+    }
+    // Latar STYLE ELEMENT / MARKER beserta nomor 1-25
+    void drawStrip(Graphics& g) {
+        g.setColour(Colour(0xff333849)); g.fillRoundedRectangle(4.0f, 801.0f, 1892.0f, 109.0f, 6.0f);
+        g.setColour(Colours::white); g.setFont(FontOptions(14.0f, Font::bold));
+        g.drawText("STYLE ELEMENT / MARKER", 14, 804, 240, 16, Justification::left);
+        g.setColour(Colours::white.withAlpha(0.35f)); g.fillRect(222, 812, 1664, 1);
+        g.setColour(Colours::white.withAlpha(0.8f));
+        for (int i = 0; i < 25; ++i) g.drawText(String(i + 1), 10 + i * 1888 / 25, 892, 73, 16, Justification::centred);
     }
     // "V Arranger" dalam kotak putih dengan 2 garis hitam tipis
     void drawTitle(Graphics& g) {
@@ -1186,9 +1213,16 @@ public:
     Main() {
         setLookAndFeel(&look);
         canvas = std::make_unique<Canvas>(e, dm);
+        canvas->setOpaque(true);
         addAndMakeVisible(*canvas);
+        setOpaque(true);
         setSize(1240, 595);
-        // jendela digambar dulu, baru audio, SoundFont, dan VST dimuat
+    }
+    void paint(Graphics& g) override { g.fillAll(Colour(skin().bg)); }
+    // jendela digambar dulu, baru audio, SoundFont, dan VST dimuat
+    void paintOverChildren(Graphics&) override {
+        if (started) return;
+        started = true;
         Component::SafePointer<Main> safe(this);
         Timer::callAfterDelay(300, [safe] { if (auto* m = safe.getComponent()) m->startSound(); });
     }
@@ -1208,6 +1242,7 @@ private:
         canvas->loadSounds();
     }
     static File settings() { return File::getSpecialLocation(File::userApplicationDataDirectory).getChildFile("PCAAudio.xml"); }
+    bool started = false;
     Silver look;
     Engine e;
     AudioDeviceManager dm;
@@ -1265,9 +1300,14 @@ struct Window : DocumentWindow {
     Window() : DocumentWindow("V Arranger", Colours::black, allButtons) {
         setUsingNativeTitleBar(true);
         setContentOwned(new Main(), true);
+        setBackgroundColour(Colour(skin().bg));
         setResizable(true, false);
         centreWithSize(getWidth(), getHeight());
+       #if JUCE_WINDOWS
+        if (auto* peer = getPeer()) peer->setCurrentRenderingEngine(0);   // renderer software: tanpa kedip putih
+       #endif
         setVisible(true);
+        if (auto* peer = getPeer()) peer->performAnyPendingRepaintsNow();
     }
     void closeButtonPressed() override { JUCEApplication::getInstance()->systemRequestedQuit(); }
 };
