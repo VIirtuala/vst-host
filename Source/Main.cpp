@@ -249,13 +249,26 @@ struct Silver : LookAndFeel_V4 {
         g.drawFittedText(b.getButtonText(), b.getLocalBounds().reduced(3), Justification::centred, 2);
     }
     void drawLinearSlider(Graphics& g, int x, int y, int w, int h, float pos, float lo, float hi,
-                          Slider::SliderStyle st, Slider& s) override {
+                          const Slider::SliderStyle st, Slider& s) override {
         if (!s.isVertical()) { LookAndFeel_V4::drawLinearSlider(g, x, y, w, h, pos, lo, hi, st, s); return; }
-        const float cx = x + w * 0.5f;
-        g.setColour(Colours::black); g.fillRoundedRectangle(cx - 9, (float) y - 8, 18, h + 16.0f, 8);
-        g.setGradientFill(ColourGradient(Colour(0xff777777), 0, pos - 14, Colour(0xff111111), 0, pos + 14, false));
-        g.fillRoundedRectangle(cx - 22, pos - 13, 44, 26, 4);
-        g.setColour(Colours::white); g.fillRect(cx - 20, pos - 1, 40.0f, 2.0f);
+        const float cx = x + w * 0.42f, capW = jmin(52.0f, w * 0.5f), capH = jmin(64.0f, h * 0.3f);
+        g.setColour(Colours::white); g.fillRoundedRectangle(s.getLocalBounds().toFloat(), 6);
+        g.setColour(Colour(0xffa8a8a8)); g.setFont(Font(FontOptions(12.0f)));
+        for (int v : { 10, 5, 0, -5, -10, -20, -26 }) {
+            const float ty = s.getPositionOfValue(v), th = v == 0 ? 5.0f : 2.0f;
+            g.fillRect(cx - capW * 0.5f, ty - th / 2, capW * 0.36f, th); g.fillRect(cx + capW * 0.14f, ty - th / 2, capW * 0.36f, th);
+            g.drawText(v == -26 ? String::fromUTF8("\xe2\x88\x9e") : String(std::abs(v)), (int) (cx + capW * 0.5f) + 3, (int) ty - 7, 22, 14, Justification::left);
+        }
+        for (float dy = s.getPositionOfValue(5) + 5; dy < s.getPositionOfValue(-5) - 4; dy += 6)
+            for (float dx = 0; dx < capW * 0.34f; dx += 8) { const float o = (int) (dy / 6) % 2 ? 4.0f : 0.0f; g.fillRect(cx - capW * 0.5f + dx + o, dy, 3.0f, 3.0f); g.fillRect(cx + capW * 0.16f + dx + o, dy, 3.0f, 3.0f); }
+        g.setColour(Colour(0xff2e2e2e)); g.fillRoundedRectangle(cx - 6, y - 8.0f, 12, h + 16.0f, 6);
+        const Rectangle<float> cap(cx - capW / 2, pos - capH / 2, capW, capH);
+        g.setColour(Colours::black.withAlpha(0.3f)); g.fillRoundedRectangle(cap.translated(5, 4), 4);
+        ColourGradient grad(Colour(0xff999999), 0, cap.getY(), Colour(0xff222222), 0, cap.getBottom(), false);
+        grad.addColour(0.18, Colour(0xff111111)); grad.addColour(0.5, Colour(0xff555555)); grad.addColour(0.8, Colour(0xff999999)); grad.addColour(0.86, Colour(0xff050505));
+        g.setGradientFill(grad); g.fillRoundedRectangle(cap, 4);
+        g.setColour(Colours::black); for (float k : { 0.18f, 0.3f, 0.68f }) g.fillRect(cap.getX(), cap.getY() + capH * k, capW, 1.5f);
+        g.setColour(Colour(0xffdddddd)); g.fillRect(cap.getX(), pos - 1.5f, capW, 3.0f);
     }
 };
 
@@ -268,7 +281,8 @@ struct SplitKeys : MidiKeyboardComponent {
 };
 
 struct Chip : TextButton {
-    std::function<void(juce::Point<int>)> dropped;
+    std::function<void(juce::Point<int>)> dropped, moving;
+    void mouseDrag(const MouseEvent& ev) override { TextButton::mouseDrag(ev); if (moving && !ev.mods.isPopupMenu()) moving(ev.getScreenPosition()); }
     std::function<void()> right;
     void mouseDown(const MouseEvent& ev) override { if (ev.mods.isPopupMenu()) { if (right) right(); } else TextButton::mouseDown(ev); }
     void mouseUp(const MouseEvent& ev) override { if (ev.mods.isPopupMenu()) return; TextButton::mouseUp(ev); if (ev.mouseWasDraggedSinceMouseDown() && dropped) dropped(ev.getScreenPosition()); }
@@ -354,42 +368,48 @@ struct Canvas : Component, private Timer {
             b->onClick = [this, name, i] { useStyle(name); hue = i / 16.0f; };
             b->edit = [this, name, i] { useStyle(name); hue = i / 16.0f; show(true); };
         }
-        for (int i = 0; i < 3; ++i) faders[i] = fader({ 1590 + i * 115, 48, 56, 250 }, i == 0 ? 3 : i == 1 ? 0 : 4, 0);
+        for (int i = 0; i < 3; ++i) faders[i] = fader({ 1566 + i * 111, 52, 104, 248 }, i == 0 ? 3 : i == 1 ? 0 : 4, 0);
         const char* parts3[] = { "LEFT", "RH 1", "RH 2" };
         for (int i = 0; i < 3; ++i) partB[i] = btn(parts3[i], { 1564 + i * 111, 308, 108, 52 }, [this, i] { if (!ModifierKeys::currentModifiers.isPopupMenu()) e.power(i, !e.on[i]); });
         for (int i = 0; i < 3; ++i) { partB[i]->getProperties().set("lamp", true); partB[i]->addMouseListener(this, false); partB[i]->setTriggeredOnMouseDown(true); }
-        auto* sp = slider({ 90, 395, 910, 28 }, false);
+        auto* sp = slider({ 100, 396, 900, 36 }, false);
         sp->setRange(36, 84, 1); sp->setValue(e.split.load());
         sp->onValueChange = [this, sp] { e.split = (int) sp->getValue(); };
-        acmp = btn("ACMP", { 16, 432, 52, 30 }, [this] { e.acmp = !e.acmp; });
-        syncA = btn("SYNC START", { 72, 432, 100, 30 }, [this] { e.syncStart = !e.syncStart; });
-        syncB = btn("SYNC STOP", { 176, 432, 100, 30 }, [this] { e.syncStop = !e.syncStop; });
-        play = btn("PLAY", { 280, 432, 54, 30 }, [this] { e.start(); });
-        btn("STOP", { 338, 432, 54, 30 }, [this] { e.stop(); });
+        acmp = btn("ACMP", { 16, 462, 52, 56 }, [this] { e.acmp = !e.acmp; });
+        syncA = btn("SYNC START", { 72, 462, 100, 56 }, [this] { e.syncStart = !e.syncStart; });
+        syncB = btn("SYNC STOP", { 176, 462, 100, 56 }, [this] { e.syncStop = !e.syncStop; });
+        play = btn("PLAY", { 280, 462, 54, 56 }, [this] { e.start(); });
+        btn("STOP", { 338, 462, 54, 56 }, [this] { e.stop(); });
         auto step = [this](int x, std::function<void(int)> f) {
-            btn("-", { x, 432, 32, 30 }, [f] { f(-1); }); btn("+", { x + 36, 432, 32, 30 }, [f] { f(1); }); };
+            btn("-", { x, 462, 32, 56 }, [f] { f(-1); }); btn("+", { x + 36, 462, 32, 56 }, [f] { f(1); }); };
         step(466, [this](int v) { e.trans = jlimit(-12, 12, e.trans + v); });
         step(590, [this](int v) { e.oct = jlimit(-2, 2, e.oct + v); });
         step(760, [this](int v) { e.tempo = jlimit(40, 240, e.tempo + v); });
-        btn("RESET TEMPO", { 836, 432, 110, 30 }, [this] { e.tempo = 110; });
-        btn("PANIC", { 952, 432, 62, 30 }, [this] { e.panic(); });
-        saveB = btn("SAVE", { 1852, 394, 46, 30 }, [this] { saving = !saving; });
-        for (int i = 0; i < 16; ++i) btn(String(i + 1), { 1046 + i * 54, 426, 50, 32 }, [this, i] { bank(i); });
+        btn("RESET TEMPO", { 836, 462, 110, 56 }, [this] { e.tempo = 110; });
+        btn("PANIC", { 952, 462, 62, 56 }, [this] { e.panic(); });
+        saveB = btn("SAVE", { 1836, 374, 60, 28 }, [this] { saving = !saving; });
+        for (int i = 0; i < 16; ++i) { bankB[i] = btn(String(i + 1), bankRect(i), [this, i] { select(i); bank(i); }); bankLabel(i); }
+        nameBox = add(new Label(), { 1050, 405, 846, 30 });
+        nameBox->setEditable(true); nameBox->setJustificationType(Justification::centred);
+        nameBox->setColour(Label::backgroundColourId, Colours::white); nameBox->setColour(Label::textColourId, Colours::black);
+        nameBox->setColour(Label::textWhenEditingColourId, Colours::black);
+        nameBox->onTextChange = [this] { nameFile(current).replaceWithText(nameBox->getText()); bankLabel(current); };
+        select(0);
         btn("MIDI / AUDIO", { 102, 2, 170, 34 }, [this] {
             DialogWindow::LaunchOptions o;
             auto* p = new AudioDeviceSelectorComponent(dm, 0, 0, 2, 8, true, false, true, false);
             p->setSize(520, 440);
             o.content.setOwned(p); o.dialogTitle = "Audio / MIDI"; o.launchAsync(); });
-        btn("VST", { 1050, 466, 720, 32 }, [this] { toggleList(); });
-        btn("EDIT VST", { 1786, 466, 111, 32 }, [this] {
+        btn("VST", { 1050, 534, 360, 28 }, [this] { toggleList(); });
+        btn("EDIT VST", { 1786, 534, 111, 28 }, [this] {
             PopupMenu m; const char* n[] = { "LEFT", "RH 1", "RH 2" };
             for (int p = 0; p < 3; ++p) if (e.vst[p]) m.addItem(String(n[p]) + ": " + e.vst[p]->getName(), [this, p] { editVst(p); });
             if (m.getNumItems() == 0) message = "Pilih VST dulu"; else m.showMenuAsync({}); });
         for (int i = 0; i < 8; ++i) {
             const int x = 100 + i * 237, ch = i == 1 ? 1 : i == 2 ? 2 : i == 7 ? 9 : -1;
-            btn("S", { x, 544, 24, 24 }, [this] { soon(); });
-            auto* m = btn("M", { x + 30, 544, 24, 24 }, [] {});
-            auto* f = fader({ x + 14, 580, 44, 58 }, ch, 0);
+            btn("S", { x, 600, 24, 24 }, [this] { soon(); });
+            auto* m = btn("M", { x + 30, 600, 24, 24 }, [] {});
+            auto* f = fader({ x - 30, 632, 120, 158 }, ch, 0);
             m->onClick = [this, m, f, ch] {
                 if (ch < 0) { soon(); return; }
                 m->setToggleState(!m->getToggleState(), dontSendNotification);
@@ -400,7 +420,7 @@ struct Canvas : Component, private Timer {
             "Fill 1", "Fill 2", "Fill 3", "Fill 4", "Break", "Ending 1", "Ending 2", "Ending 3", "Ending 4" };
         for (int i = 0; i < 25; ++i) {
             const int s = i == 0 ? Intro : i == 8 ? MainA : i == 9 ? MainB : i == 16 ? Fill : i == 21 ? Ending : -1;
-            auto* b = btn(parts[i], { 10 + i * 76, 678, 74, 78 }, [this, s] {
+            auto* b = btn(parts[i], { 10 + i * 76, 804, 74, 102 }, [this, s] {
                 if (s < 0) soon(); else if (e.playing) e.pending = s; else e.section = s; });
             if (s >= 0) secBtn[s] = b;
         }
@@ -424,12 +444,9 @@ struct Canvas : Component, private Timer {
                 grid[r][n]->setColour(ToggleButton::tickDisabledColourId, Colours::black);
                 grid[r][n]->onClick = [this, r, n] { e.drum[jmax(0, shown)][r][n] = grid[r][n]->getToggleState(); };
             }
-        addAndMakeVisible(keyboard);
-        keyboard.setBounds(10, 778, 1886, 130);
-        keyboard.setAvailableRange(36, 96);
-        keyboard.setKeyWidth(1886 / 36.0f);
-        keyboard.setKeyPressBaseOctave(5);
         if (file("PCArrangerSF2.txt").existsAsFile()) loadFont(File(file("PCArrangerSF2.txt").loadFileAsString()));
+        ghost.setInterceptsMouseClicks(false, false); ghost.setColour(Label::backgroundColourId, Colours::black.withAlpha(0.8f)); ghost.setColour(Label::textColourId, Colours::white);
+        addChildComponent(ghost);
         preload();
         show(false);
         startTimerHz(30);
@@ -449,35 +466,36 @@ struct Canvas : Component, private Timer {
             for (int n = 0; n < 16; ++n) g.drawText(String(n + 1), 160 + n * 108, 130, 40, 30, Justification::centred);
             return;
         }
-        const Rectangle<int> panels[] = { { 10, 44, 462, 320 }, { 1556, 44, 342, 320 }, { 10, 386, 1012, 124 },
-                                          { 1040, 386, 858, 124 }, { 10, 524, 1888, 140 } };
+        const Rectangle<int> panels[] = { { 10, 44, 462, 320 }, { 1556, 44, 342, 320 }, { 10, 372, 1012, 196 },
+                                          { 1040, 372, 868, 196 }, { 10, 574, 1888, 224 } };
         g.setColour(Colour(0xffa6a6a6));
         for (auto& r : panels) g.fillRoundedRectangle(r.toFloat(), 6);
         g.setGradientFill(ColourGradient(Colour::fromHSV(hue, 0.85f, 0.2f, 1.0f), 490, 44, Colour::fromHSV(hue + 0.12f, 0.6f, 0.75f, 1.0f), 1536, 326, false));
         g.fillRect(490, 44, 1046, 282);
-        for (int k = 0; k < 24; ++k)
-            for (int seg = 0; seg < 20; ++seg) {
-                const bool lit = seg < roundToInt(bars[k] * 20);
-                g.setColour(Colour::fromHSV(seg < 12 ? 0.33f : seg < 16 ? 0.15f : 0.0f, 0.95f, 1.0f, lit ? 0.95f : 0.12f));
-                g.fillRect(505 + k * 26.0f, 310 - seg * 12.0f, 22.0f, 9.0f);
-            }
+        for (int k = 0; k < 24; ++k) {
+            const float h = 4 + bars[k] * 240;
+            const Rectangle<float> r(505 + k * 26.0f, 314 - h, 22.0f, h);
+            g.setGradientFill(ColourGradient(Colour::fromHSV(k / 24.0f, 0.9f, 1.0f, 1.0f), r.getX(), r.getY(), Colour::fromHSV(k / 24.0f + 0.15f, 0.9f, 0.55f, 1.0f), r.getX(), 314, false));
+            g.fillRect(r);
+        }
         preview(g);
         g.setColour(Colour(0xff43201c)); g.fillRect(490, 326, 1046, 38);
         g.setColour(Colours::white);
         g.drawText(info, 500, 334, 1020, 24, Justification::left);
         g.setColour(Colour(0xff111111));
-        g.drawText("SPLIT " + MidiMessage::getMidiNoteName(e.split, true, true, 4), 14, 396, 76, 24, Justification::left);
-        g.drawText("TRANS " + String(e.trans.load()), 396, 434, 70, 24, Justification::centred);
-        g.drawText("OCT " + String(e.oct.load()), 524, 434, 62, 24, Justification::centred);
-        g.drawText("TEMPO " + String(e.tempo.load()), 660, 434, 98, 24, Justification::centred);
+        g.drawText("SPLIT " + MidiMessage::getMidiNoteName(e.split, true, true, 4), 14, 402, 80, 24, Justification::left);
+        g.drawText("TRANS " + String(e.trans.load()), 396, 478, 70, 24, Justification::centred);
+        g.drawText("OCT " + String(e.oct.load()), 524, 478, 62, 24, Justification::centred);
+        g.drawText("TEMPO " + String(e.tempo.load()), 660, 478, 98, 24, Justification::centred);
         g.drawText("MIDI: " + String(MidiInput::getAvailableDevices().size()) + " input", 1500, 6, 220, 26, Justification::right);
         const char* mx[] = { "Rhythm", "Bass", "Chord 1", "Chord 2", "Pad", "Phrase 1", "Phrase 2", "Drums" };
-        for (int i = 0; i < 8; ++i) g.drawText(mx[i], 67 + i * 237, 522, 120, 22, Justification::centred);
-        g.setColour(Colour(0xff8a6d00)); g.drawText("BANK MEMORIES", 1300, 394, 340, 28, Justification::centred);
+        for (int i = 0; i < 8; ++i) g.drawText(mx[i], 67 + i * 237, 578, 120, 22, Justification::centred);
+        g.setColour(Colours::black); g.drawText("BANK MEMORIES", 1300, 374, 340, 28, Justification::centred);
     }
 
 private:
     SplitKeys keyboard { e };
+    TextButton* bankB[16] {}; Label* nameBox = nullptr; Label ghost; int current = 0;
     Slider* faders[3] {}; TextButton* partB[3] {}; 
     int inst[3] { -1, -1, -1 };
     String styleName, vstPath[3], partName[3];
@@ -674,6 +692,14 @@ private:
         }
         editor[p]->setVisible(true); editor[p]->toFront(true);
     }
+    static Rectangle<int> bankRect(int i) { return { 1050 + (i % 8) * 106, 440 + (i / 8) * 46, 104, 43 }; }
+    static File nameFile(int i) { return file("PCABankName_" + String(i + 1) + ".txt"); }
+    void bankLabel(int i) { const auto n = nameFile(i).loadFileAsString(); bankB[i]->setButtonText(String(i + 1) + (n.isEmpty() ? String() : "\n" + n)); }
+    void select(int i) {
+        current = i;
+        for (int b = 0; b < 16; ++b) bankB[b]->setToggleState(b == i, dontSendNotification);
+        nameBox->setText(nameFile(i).loadFileAsString(), dontSendNotification);
+    }
     void toggleList() { if (list) list.reset(); else openList(1); }
     void openList(int part) {
         list = std::make_unique<Viewport>();
@@ -683,9 +709,16 @@ private:
             auto* c = new Chip(); c->setButtonText(name); c->setBounds(0, rows++ * 34, 440, 32); holder->addAndMakeVisible(c);
             c->onClick = [this, pick, name] { pick(); shownName.clear(); };
             c->right = [this, name] { pictureMenu(name); };
-            c->dropped = [this, pick](juce::Point<int> screen) {
+            c->moving = [this, name](juce::Point<int> screen) {
                 const auto at = getLocalPoint(nullptr, screen);
-                for (int b = 0; b < 16; ++b) if (Rectangle<int>(1046 + b * 54, 426, 50, 32).contains(at) && pick()) store(b);
+                ghost.setText(String::fromUTF8("\xe2\x86\x96 ") + name, dontSendNotification);
+                ghost.setBounds(at.x, at.y, 260, 30); ghost.setVisible(true); ghost.toFront(false);
+                for (int b = 0; b < 16; ++b) bankB[b]->setToggleState(bankRect(b).contains(at), dontSendNotification);
+            };
+            c->dropped = [this, pick, name](juce::Point<int> screen) {
+                ghost.setVisible(false);
+                const auto at = getLocalPoint(nullptr, screen);
+                for (int b = 0; b < 16; ++b) if (bankRect(b).contains(at) && pick()) { nameFile(b).replaceWithText(name); store(b); bankLabel(b); select(b); }
             };
         };
         for (auto& path : plugins()) row(File(path).getFileNameWithoutExtension(), [this, part, path] { return loadVst(part, path); });
@@ -709,6 +742,8 @@ private:
         }
         file("PCABank3_" + String(i + 1) + ".txt").replaceWithText(v.joinIntoString("\n"));
         preload();
+        if (nameFile(i).loadFileAsString().isEmpty()) nameFile(i).replaceWithText(partName[1]);
+        bankLabel(i); select(i);
         saving = false; message = "Tersimpan di bank " + String(i + 1);
     }
     void bank(int i) {
