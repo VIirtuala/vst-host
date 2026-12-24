@@ -1273,26 +1273,8 @@ static void makeShortcut() {
     if (done.loadFileAsString() == exe.getFullPathName()) return;
     dir.createDirectory();
 
-    MemoryOutputStream png; PNGImageFormat().writeImageToStream(appIcon(), png);
-    MemoryOutputStream ico;
-    ico.writeShort(0); ico.writeShort(1); ico.writeShort(1);                       // header ICO
-    ico.writeByte(0); ico.writeByte(0); ico.writeByte(0); ico.writeByte(0);        // 256 x 256
-    ico.writeShort(1); ico.writeShort(32); ico.writeInt((int) png.getDataSize()); ico.writeInt(22);
-    ico.write(png.getData(), png.getDataSize());
-    const auto icon = dir.getChildFile("V Arranger.ico");
-    icon.replaceWithData(ico.getData(), ico.getDataSize());
-
-    auto quoted = [](const String& t) { return "'" + t.replace("'", "''") + "'"; };
     const auto link = File::getSpecialLocation(File::userDesktopDirectory).getChildFile("V Arranger.lnk");
-    const String script = "$s=(New-Object -ComObject WScript.Shell).CreateShortcut(" + quoted(link.getFullPathName()) + "); "
-        "$s.TargetPath=" + quoted(exe.getFullPathName()) + "; "
-        "$s.WorkingDirectory=" + quoted(exe.getParentDirectory().getFullPathName()) + "; "
-        "$s.IconLocation=" + quoted(icon.getFullPathName() + ",0") + "; $s.Save()";
-    Thread::launch([script, done, path = exe.getFullPathName()] {   // tidak menahan tampilan
-        ChildProcess c;
-        if (c.start(StringArray { "powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", script })
-            && c.waitForProcessToFinish(15000) && c.getExitCode() == 0) done.replaceWithText(path);
-    });
+    if (exe.createShortcut("V Arranger", link)) done.replaceWithText(exe.getFullPathName());
    #endif
 }
 
