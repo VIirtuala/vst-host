@@ -315,12 +315,12 @@ struct Silver : LookAndFeel_V4 {
         const float cx = x + w * 0.42f, capW = jmin(52.0f, w * 0.5f), capH = jmin(64.0f, h * 0.3f);
         g.setColour(Colour(skin().mark)); g.setFont(Font(FontOptions(12.0f)));
         for (int v : { 10, 5, 0, -5, -10, -20, -26 }) {
-            const float ty = s.getPositionOfValue(v), th = v == 0 ? 5.0f : 2.0f;
+            const float ty = s.getPositionOfValue(v), th = v == 0 ? 2.0f : 1.0f;
             g.fillRect(cx - capW * 0.5f, ty - th / 2, capW * 0.36f, th); g.fillRect(cx + capW * 0.14f, ty - th / 2, capW * 0.36f, th);
             g.drawText(v == -26 ? String::fromUTF8("\xe2\x88\x9e") : String(std::abs(v)), (int) (cx + capW * 0.5f) + 3, (int) ty - 7, 22, 14, Justification::left);
         }
         for (float dy = s.getPositionOfValue(5) + 5; dy < s.getPositionOfValue(-5) - 4; dy += 6)
-            for (float dx = 0; dx < capW * 0.34f; dx += 8) { const float o = (int) (dy / 6) % 2 ? 4.0f : 0.0f; g.fillRect(cx - capW * 0.5f + dx + o, dy, 3.0f, 3.0f); g.fillRect(cx + capW * 0.16f + dx + o, dy, 3.0f, 3.0f); }
+            for (float dx = 0; dx < capW * 0.34f; dx += 8) { const float o = (int) (dy / 6) % 2 ? 4.0f : 0.0f; g.fillRect(cx - capW * 0.5f + dx + o, dy, 1.5f, 1.5f); g.fillRect(cx + capW * 0.16f + dx + o, dy, 1.5f, 1.5f); }
         g.setColour(Colour(skin().track)); g.fillRoundedRectangle(cx - 6, y - 8.0f, 12, h + 16.0f, 6);
         const Rectangle<float> cap(cx - capW / 2, pos - capH / 2, capW, capH);
         g.setColour(Colours::black.withAlpha(0.3f)); g.fillRoundedRectangle(cap.translated(5, 4), 4);
@@ -443,6 +443,17 @@ struct LearnBox : Component {
     }
 };
 
+struct PopPanel : Component {
+    String title; StringArray marks;
+    void paint(Graphics& g) override {
+        g.setColour(Colour(skin().panel)); g.fillRoundedRectangle(getLocalBounds().toFloat(), 8);
+        g.setColour(Colour(0xff1e88ff)); g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(1), 8, 2);
+        g.setColour(Colour(skin().ink)); g.setFont(FontOptions(15.0f, Font::bold));
+        g.drawText(title, 0, 4, getWidth(), 18, Justification::centred);
+        for (int i = 0; i < marks.size(); ++i) g.drawText(marks[i], 8 + i * 66, 24, 66, 16, Justification::centred);
+    }
+};
+
 struct Canvas : Component, private Timer {
     Engine& e; AudioDeviceManager& dm;
     Canvas(Engine& en, AudioDeviceManager& d) : e(en), dm(d) {
@@ -451,24 +462,25 @@ struct Canvas : Component, private Timer {
         skinNo = jlimit(0, 2, file("PCASkin.txt").loadFileAsString().getIntValue());
         loadMap(false); loadMap(true);
         page = false;
-        btn("FILE", { 8, 2, 90, 34 }, [this] { fileMenu(); });
+        btn("FILE", { 82, 2, 90, 34 }, [this] { fileMenu(); });
         btn("MIDI LEARN", { 1728, 2, 100, 34 }, [this] { openLearn(true); });
-        btn("STYLE", { 16, 50, 450, 32 }, [] {});
-        const char* cats[] = { "Pop", "Dangdut", "Jazz", "Latin", "Rock", "Gamelan" };
-        for (int i = 0; i < 6; ++i) btn(cats[i], { 16, 83 + i * 28, 170, 26 }, [this] { soon(); });
-        const char* st[] = { "8 Beat", "16 Beat", "Ballad", "Pop Rock", "Dance Pop", "Soft Pop", "Funky Pop", "Disco",
-            "8 Beat II", "16 Beat II", "Ballad II", "Pop Rock II", "Dance Pop II", "Soft Pop II", "Funky Pop II", "Disco II" };
+        initFolders();
+        btn("STYLE", { 16, 50, 450, 30 }, [this] { currentDir().revealToUser(); });
+        for (int i = 0; i < numFolders; ++i)
+            folderB[i] = btn(folderName(i), { 16, 83 + i * 46, 90, 43 }, [this, i] { cat = i; sub = 0; refreshStyles(); });
+        for (int i = 0; i < maxSubs; ++i)
+            subB[i] = btn({}, { 110, 83 + i * 46, 100, 43 }, [this, i] { sub = i; refreshStyles(); });
         for (int i = 0; i < 16; ++i) {
-            const String name(st[i]);
-            auto* b = add(new StyleButton(name), { 191 + (i % 4) * 69, 83 + (i / 4) * 70, 66, 67 });
-            b->onClick = [this, name, i] { useStyle(name); hue = i / 16.0f; };
-            b->edit = [this, name, i] { useStyle(name); hue = i / 16.0f; show(true); };
+            auto* b = add(new StyleButton(String()), { 214 + (i % 2) * 127, 83 + (i / 2) * 35, 125, 33 });
+            styleB[i] = b;
+            b->onClick = [this, i] { pickStyle(i); };
+            b->edit = [this, i] { pickStyle(i); show(true); };
         }
         for (int i = 0; i < 3; ++i) faders[i] = fader({ 1566 + i * 111, 196, 104, 116 }, i == 0 ? 3 : i == 1 ? 0 : 4, 0);
         const char* parts3[] = { "LEFT", "RH 1", "RH 2" };
         for (int i = 0; i < 3; ++i) partB[i] = btn(parts3[i], { 1564 + i * 111, 316, 108, 44 }, [this, i] { if (!ModifierKeys::currentModifiers.isPopupMenu()) e.power(i, !e.on[i]); });
         for (int i = 0; i < 3; ++i) { partB[i]->getProperties().set("lamp", true); partB[i]->addMouseListener(this, false); partB[i]->setTriggeredOnMouseDown(true); }
-        auto* sp = slider({ 226, 396, 786, 36 }, false);
+        auto* sp = slider({ 126, 396, 886, 36 }, false);
         sp->setRange(36, 84, 1); sp->setValue(e.split.load());
         sp->onValueChange = [this, sp] { e.split = (int) sp->getValue(); };
         acmp = btn("ACMP", { 16, 462, 52, 56 }, [this] { e.acmp = !e.acmp; });
@@ -488,15 +500,28 @@ struct Canvas : Component, private Timer {
         const int padKeys[] = { 49, 39, 54, 56 };   // crash, clap, tamborin, cowbell
         for (int i = 0; i < 4; ++i) btn("PAD " + String(i + 1), { 280 + i * 94, 524, 90, 40 }, [this, k = padKeys[i]] { e.pad(k); });
         btn("PC LEARN", { 1620, 2, 100, 34 }, [this] { openLearn(false); });
+        eqBtn = btn("EQ", { 8, 2, 70, 34 }, [this] { togglePop(eqPanel); });
+        skinBtn = btn("SKIN", { 1832, 2, 60, 34 }, [this] { togglePop(skinPanel); });
+        eqPanel.title = "EQ STYLE"; eqPanel.marks = { "60", "150", "400", "1K", "3.5K", "10K" };
+        skinPanel.title = "SKIN";
+        addChildComponent(eqPanel); eqPanel.setBounds(8, 40, 412, 204);
+        addChildComponent(skinPanel); skinPanel.setBounds(1776, 40, 116, 192);
         const char* skinNames[] = { "SILVER", "ABU-ABU", "HITAM" };
         for (int i = 0; i < 3; ++i) {
-            skinB[i] = btn(skinNames[i], { 1796, 606 + i * 62, 96, 54 }, [this, i] { skinNo = i; file("PCASkin.txt").replaceWithText(String(i)); applySkin(); });
+            skinB[i] = popSkins.add(new TextButton(skinNames[i]));
+            skinB[i]->setWantsKeyboardFocus(false); skinB[i]->setMouseClickGrabsKeyboardFocus(false);
+            skinB[i]->onClick = [this, i] { skinNo = i; file("PCASkin.txt").replaceWithText(String(i)); applySkin(); closePops(); };
             skinB[i]->getProperties().set("skin", i);
+            skinPanel.addAndMakeVisible(skinB[i]); skinB[i]->setBounds(8, 28 + i * 53, 100, 50);
         }
         StringArray eqSaved; eqSaved.addLines(file("PCAEq6.txt").loadFileAsString());
         for (int i = 0; i < 6; ++i) {
             const float db = eqSaved[i].getFloatValue();
-            eqF[i] = fader({ 16 + i * 75, 632, 73, 158 }, -1, db); e.setEq(i, db);
+            eqF[i] = popEq.add(new Slider(Slider::LinearVertical, Slider::NoTextBox));
+            eqF[i]->setWantsKeyboardFocus(false); eqF[i]->setMouseClickGrabsKeyboardFocus(false);
+            eqF[i]->setRange(-26, 12, 1); eqF[i]->setValue(db, dontSendNotification);
+            eqPanel.addAndMakeVisible(eqF[i]); eqF[i]->setBounds(8 + i * 66, 46, 66, 148);
+            e.setEq(i, db);
             eqF[i]->onValueChange = [this, i] { e.setEq(i, (float) eqF[i]->getValue());
                 StringArray v; for (auto* f : eqF) v.add(String(f->getValue()));
                 file("PCAEq6.txt").replaceWithText(v.joinIntoString("\n")); };
@@ -519,7 +544,7 @@ struct Canvas : Component, private Timer {
         nameBox->setColour(Label::textWhenEditingColourId, Colours::black);
         nameBox->onTextChange = [this] { nameFile(current).replaceWithText(nameBox->getText()); bankLabel(current); };
         select(0);
-        btn("MIDI / AUDIO", { 102, 2, 170, 34 }, [this] {
+        btn("MIDI / AUDIO", { 176, 2, 170, 34 }, [this] {
             DialogWindow::LaunchOptions o;
             auto* p = new AudioDeviceSelectorComponent(dm, 0, 0, 2, 8, true, false, true, false);
             p->setSize(520, 440);
@@ -530,10 +555,10 @@ struct Canvas : Component, private Timer {
             for (int p = 0; p < 3; ++p) if (e.vst[p]) m.addItem(String(n[p]) + ": " + e.vst[p]->getName(), [this, p] { editVst(p); });
             if (m.getNumItems() == 0) message = "Pilih VST dulu"; else m.showMenuAsync({}); });
         for (int i = 0; i < 8; ++i) {
-            const int x = 510 + i * 162, ch = i == 1 ? 1 : i == 2 ? 2 : i == 7 ? 9 : -1;
-            btn("S", { x, 600, 24, 24 }, [this] { soon(); });
-            auto* m = btn("M", { x + 30, 600, 24, 24 }, [] {});
-            auto* f = fader({ x - 30, 632, 120, 158 }, ch, 0);
+            const int c = 128 + i * 236, ch = i == 1 ? 1 : i == 2 ? 2 : i == 7 ? 9 : -1;
+            btn("S", { c - 27, 600, 24, 24 }, [this] { soon(); });
+            auto* m = btn("M", { c + 3, 600, 24, 24 }, [] {});
+            auto* f = fader({ c - 60, 632, 120, 158 }, ch, 0);
             m->onClick = [this, m, f, ch] {
                 if (ch < 0) { soon(); return; }
                 m->setToggleState(!m->getToggleState(), dontSendNotification);
@@ -550,13 +575,13 @@ struct Canvas : Component, private Timer {
         }
         page = true;
         btn("< MAIN", { 8, 2, 170, 34 }, [this] { show(false); });
-        btn("Buka Style", { 16, 50, 180, 40 }, [this] { choose("*.pcstyle", false, [this](File f) {
+        btn("Buka Style", { 16, 50, 180, 40 }, [this] { choose(currentDir(), "*.pcstyle", false, [this](File f) {
             const auto t = f.loadFileAsString(); int i = 0;
             if (t.length() >= 96) for (auto& v : e.drum) for (auto& r : v) for (auto& b : r) b = t[i++] == '1';
             shown = -1; }); });
         btn("Simpan Style", { 204, 50, 180, 40 }, [this] {
             if (styleName.isNotEmpty()) savePattern(styleFile(styleName));
-            else choose("*.pcstyle", true, [this](File f) { savePattern(f.withFileExtension("pcstyle")); }); });
+            else choose(currentDir(), "*.pcstyle", true, [this](File f) { savePattern(f.withFileExtension("pcstyle")); refreshStyles(); }); });
         btn("Reset Pola", { 392, 50, 180, 40 }, [this] { e.resetPattern(); shown = -1; });
         btn("START / STOP", { 600, 50, 180, 40 }, [this] { if (e.playing) e.stop(); else e.start(); });
         btn("Main A", { 788, 50, 120, 40 }, [this] { if (e.playing) e.pending = MainA; else e.section = MainA; });
@@ -583,7 +608,8 @@ struct Canvas : Component, private Timer {
     void paint(Graphics& g) override {
         g.fillAll(Colour(skin().bg));
         g.setColour(Colour(skin().ink)); g.setFont(FontOptions(24.0f, Font::bold));
-        g.drawText(creator ? "STYLE CREATOR" : "V A   A R R A N G E R", 650, 0, 600, 40, Justification::centred);
+        if (creator) g.drawText("STYLE CREATOR", 650, 0, 600, 40, Justification::centred);
+        else drawTitle(g);
         g.setFont(FontOptions(17.0f));
         if (creator) {
             const char* rows[] = { "KICK", "SNARE", "HI-HAT" };
@@ -592,8 +618,7 @@ struct Canvas : Component, private Timer {
             return;
         }
         const Rectangle<int> panels[] = { { 10, 44, 462, 320 }, { 1556, 44, 342, 320 }, { 10, 372, 1012, 196 },
-                                          { 1040, 372, 868, 196 }, { 10, 574, 460, 224 },
-                                          { 478, 574, 1304, 224 }, { 1790, 574, 108, 224 } };
+                                          { 1040, 372, 868, 196 }, { 10, 574, 1888, 224 } };
         g.setColour(Colour(skin().panel));
         for (auto& r : panels) g.fillRoundedRectangle(r.toFloat(), 6);
         g.setGradientFill(ColourGradient(Colour::fromHSV(hue, 0.85f, 0.2f, 1.0f), 490, 44, Colour::fromHSV(hue + 0.12f, 0.6f, 0.75f, 1.0f), 1536, 326, false));
@@ -609,24 +634,20 @@ struct Canvas : Component, private Timer {
         g.setColour(Colour(0xff43201c)); g.fillRect(490, 326, 1046, 38);
         g.setColour(Colours::white);
         g.drawText(info, 500, 334, 1020, 24, Justification::left);
-        g.setColour(Colours::white); g.fillRoundedRectangle(16.0f, 382.0f, 200.0f, 64.0f, 8.0f);
-        g.setColour(Colour(0xff1e88ff)); g.drawRoundedRectangle(16.0f, 382.0f, 200.0f, 64.0f, 8.0f, 3.0f);
-        g.setColour(Colour(0xff111111)); g.setFont(FontOptions(19.0f, Font::bold));
-        g.drawText("SPLIT POINT", 16, 388, 200, 24, Justification::centred);
-        g.setFont(FontOptions(26.0f, Font::bold));
-        g.drawText(MidiMessage::getMidiNoteName(e.split, true, true, 4), 16, 414, 200, 28, Justification::centred);
+        g.setColour(Colours::white); g.fillRoundedRectangle(16.0f, 386.0f, 100.0f, 56.0f, 5.0f);
+        g.setColour(Colour(0xff1e88ff)); g.drawRoundedRectangle(16.0f, 386.0f, 100.0f, 56.0f, 5.0f, 2.0f);
+        g.setColour(Colour(0xff111111)); g.setFont(FontOptions(13.0f, Font::bold));
+        g.drawText("SPLIT POINT", 16, 392, 100, 18, Justification::centred);
+        g.setFont(FontOptions(20.0f, Font::bold));
+        g.drawText(MidiMessage::getMidiNoteName(e.split, true, true, 4), 16, 414, 100, 22, Justification::centred);
         g.setFont(FontOptions(17.0f)); g.setColour(Colour(skin().ink));
         g.drawText("TRANS " + String(e.trans.load()), 396, 478, 70, 24, Justification::centred);
         g.drawText("OCT " + String(e.oct.load()), 524, 478, 62, 24, Justification::centred);
         g.drawText("TEMPO " + String(e.tempo.load()), 660, 478, 98, 24, Justification::centred);
         g.drawText("MIDI: " + String(MidiInput::getAvailableDevices().size()) + " input", 1390, 6, 220, 26, Justification::right);
         const char* mx[] = { "Rhythm", "Bass", "Chord 1", "Chord 2", "Pad", "Phrase 1", "Phrase 2", "Drums" };
-        for (int i = 0; i < 8; ++i) g.drawText(mx[i], 480 + i * 162, 578, 120, 22, Justification::centred);
+        for (int i = 0; i < 8; ++i) g.drawText(mx[i], 68 + i * 236, 578, 120, 22, Justification::centred);
         g.drawText("BANK MEMORIES", 1390, 374, 212, 28, Justification::centred);
-        g.drawText("SKIN", 1790, 578, 108, 22, Justification::centred);
-        g.drawText("EQ STYLE", 10, 578, 460, 22, Justification::centred);
-        const char* bandName[] = { "60", "150", "400", "1K", "3.5K", "10K" };
-        for (int i = 0; i < 6; ++i) g.drawText(bandName[i], 16 + i * 75, 602, 73, 22, Justification::centred);
     }
 
     bool keyPressed(const KeyPress& k) override {
@@ -646,6 +667,10 @@ private:
     static constexpr int numBankSets = 32, numBars = 40, numActions = 47;
     TextButton *resetT, *stopB, *panicB, *partsB[25] {}, *skinB[3] {};
     Slider* eqF[6] {};
+    static constexpr int numFolders = 6, maxSubs = 8;
+    TextButton *folderB[numFolders] {}, *subB[maxSubs] {}, *styleB[16] {}, *eqBtn = nullptr, *skinBtn = nullptr;
+    PopPanel eqPanel, skinPanel; OwnedArray<Slider> popEq; OwnedArray<TextButton> popSkins;
+    int cat = 0, sub = 0; File styleDir;
     int pcMap[numActions] {}, midiMap[numActions] {}, waiting = -1; bool learnMidi = false;
     std::unique_ptr<LearnBox> learnBox; OwnedArray<TextButton> learnButtons;
     Label* bankTitle = nullptr; int bankSet = 0, listPart = -1;
@@ -723,7 +748,7 @@ private:
     void closeLearn() { learnButtons.clear(); learnBox.reset(); waiting = -1; listen(); }
     void openLearn(bool midi) {
         const bool same = learnBox && learnMidi == midi;
-        closeLearn(); list.reset();
+        closeLearn(); list.reset(); closePops();
         if (same) return;
         learnMidi = midi;
         const int first = midi ? 18 : 0, count = midi ? numActions - 18 : 18, rows = (count + 5) / 6;
@@ -766,6 +791,8 @@ private:
         creator = c; list.reset(); closeLearn();
         for (auto* w : pageA) w->setVisible(!c);
         for (auto* w : pageB) w->setVisible(c);
+        closePops();
+        if (!c) refreshStyles();
         repaint();
     }
     void soon() { message = "Fitur ini belum tersedia"; }
@@ -775,7 +802,96 @@ private:
         if (ok) { file("PCArrangerSF2.txt").replaceWithText(f.getFullPathName()); for (int p = 0; p < 3; ++p) setInstrument(p, inst[p]); }
         message = ok ? "SoundFont: " + f.getFileName() : String("Gagal memuat SoundFont");
     }
-    static File styleFile(const String& n) { auto d = file("PCArrangerStyles"); d.createDirectory(); return d.getChildFile(n + ".pcstyle"); }
+    // Penyimpanan default: Documents/V Arranger/Style dan Documents/V Arranger/Instrument
+    static File home() { return File::getSpecialLocation(File::userDocumentsDirectory).getChildFile("V Arranger"); }
+    static File instrumentDir() { auto d = home().getChildFile("Instrument"); d.createDirectory(); return d; }
+    // Simpanan lama di AppData disalin sekali ke Documents, aslinya tidak dihapus.
+    static File keep(const String& n) {
+        const auto now = instrumentDir().getChildFile(n), old = file(n);
+        if (!now.existsAsFile() && old.existsAsFile()) old.copyFileTo(now);
+        return now;
+    }
+    static String folderName(int i) {
+        const char* n[] = { "1. POP", "2. DUT", "3. JOWO", "4. KRC", "5. RELIGI", "6. SPOT" };
+        return n[i];
+    }
+    static File folderDir(int i) { return home().getChildFile("Style").getChildFile(folderName(i)); }
+    static StringArray subNames(int i) {
+        StringArray n;
+        for (auto& d : folderDir(i).findChildFiles(File::findDirectories, false)) n.add(d.getFileName());
+        n.sortNatural(); return n;
+    }
+    static void initFolders() {
+        instrumentDir();
+        const bool first = !home().getChildFile("Style").isDirectory();
+        const char* defaults[] = { "Indonesia|Barat|Ballad", "Original|Koplo|Remix", "Campursari|Langgam|Koplo Jowo",
+                                   "Asli|Langgam|Stambul", "Sholawat|Qasidah|Rohani", "Iklan|Jingle|Senam" };
+        for (int i = 0; i < numFolders; ++i) {
+            if (folderDir(i).isDirectory()) continue;   // folder buatan pengguna tidak diubah
+            folderDir(i).createDirectory();
+            for (auto& n : StringArray::fromTokens(defaults[i], "|", "")) folderDir(i).getChildFile(n).createDirectory();
+        }
+        if (first)   // style lama pindah (disalin) ke 1. POP / Indonesia
+            for (auto& f : file("PCArrangerStyles").findChildFiles(File::findFiles, false, "*.pcstyle"))
+                f.copyFileTo(folderDir(0).getChildFile("Indonesia").getChildFile(f.getFileName()));
+    }
+    File currentDir() const {
+        const auto n = subNames(cat);
+        return n.isEmpty() ? folderDir(cat) : folderDir(cat).getChildFile(n[jlimit(0, n.size() - 1, sub)]);
+    }
+    File styleFile(const String& n) const {
+        const auto d = styleDir == File() ? currentDir() : styleDir;
+        d.createDirectory(); return d.getChildFile(n + ".pcstyle");
+    }
+    void refreshStyles() {
+        const auto subs = subNames(cat);
+        const int n = jmin((int) maxSubs, subs.size()), pitch = n > 6 ? 276 / n : 46;
+        sub = jlimit(0, jmax(0, n - 1), sub);
+        for (int i = 0; i < numFolders; ++i) folderB[i]->setToggleState(i == cat, dontSendNotification);
+        for (int i = 0; i < maxSubs; ++i) {
+            subB[i]->setVisible(!creator && i < n);
+            if (i >= n) continue;
+            subB[i]->setButtonText(subs[i]); subB[i]->setBounds(110, 83 + i * pitch, 100, pitch - 3);
+            subB[i]->setToggleState(i == sub, dontSendNotification);
+        }
+        const auto dir = currentDir();
+        StringArray names { "8 Beat", "16 Beat", "Ballad", "Pop Rock", "Dance Pop", "Soft Pop", "Funky Pop", "Disco",
+            "8 Beat II", "16 Beat II", "Ballad II", "Pop Rock II", "Dance Pop II", "Soft Pop II", "Funky Pop II", "Disco II" };
+        int slot = 15;   // style buatan sendiri menempati slot kosong dari bawah
+        for (auto& f : dir.findChildFiles(File::findFiles, false, "*.pcstyle")) {
+            const auto name = f.getFileNameWithoutExtension();
+            if (names.contains(name)) continue;
+            while (slot >= 0 && dir.getChildFile(names[slot] + ".pcstyle").existsAsFile()) --slot;
+            if (slot >= 0) names.set(slot--, name);
+        }
+        for (int i = 0; i < 16; ++i) {
+            styleB[i]->setButtonText(names[i]);
+            styleB[i]->setToggleState(dir == styleDir && names[i] == styleName, dontSendNotification);
+        }
+    }
+    void pickStyle(int i) {
+        styleDir = currentDir(); useStyle(styleB[i]->getButtonText()); hue = i / 16.0f; refreshStyles();
+    }
+    void closePops() {
+        eqPanel.setVisible(false); skinPanel.setVisible(false);
+        if (eqBtn) eqBtn->setToggleState(false, dontSendNotification);
+        if (skinBtn) skinBtn->setToggleState(false, dontSendNotification);
+    }
+    void togglePop(PopPanel& p) {
+        const bool open = !p.isVisible();
+        closePops(); list.reset(); closeLearn();
+        p.setVisible(open); if (open) p.toFront(false);
+        (&p == &eqPanel ? eqBtn : skinBtn)->setToggleState(open, dontSendNotification);
+    }
+    // Huruf V besar di tengah, tulisan "arranger" menimpa di depannya
+    void drawTitle(Graphics& g) {
+        g.setColour(Colour(0xff1e88ff)); g.setFont(FontOptions(58.0f, Font::bold));
+        g.drawText("V", 900, -4, 100, 50, Justification::centred);
+        g.setFont(FontOptions(22.0f, Font::bold));
+        g.setColour(Colour(skin().bg));   // garis tepi supaya terbaca di atas huruf V
+        for (int dx = -2; dx <= 2; dx += 2) for (int dy = -2; dy <= 2; dy += 2) g.drawText("arranger", 850 + dx, 9 + dy, 200, 26, Justification::centred);
+        g.setColour(Colour(skin().ink)); g.drawText("arranger", 850, 9, 200, 26, Justification::centred);
+    }
     void savePattern(const File& f) {
         String t; for (auto& v : e.drum) for (auto& r : v) for (auto& b : r) t << (b ? '1' : '0');
         f.replaceWithText(t); message = "Style tersimpan";
@@ -789,8 +905,8 @@ private:
     void fileMenu() {
         PopupMenu m;
         m.addItem("New Style", [this] { styleName.clear(); for (auto& v : e.drum) for (auto& r : v) for (auto& b : r) b = false; shown = -1; show(true); });
-        m.addItem("Open Style...", [this] { choose("*.pcstyle", false, [this](File f) { styleName.clear(); loadPattern(f); }); });
-        m.addItem("Load SoundFont...", [this] { choose("*.sf2", false, [this](File f) { loadFont(f); }); });
+        m.addItem("Open Style...", [this] { choose(currentDir(), "*.pcstyle", false, [this](File f) { styleName.clear(); loadPattern(f); }); });
+        m.addItem("Load SoundFont...", [this] { choose(instrumentDir(), "*.sf2", false, [this](File f) { loadFont(f); }); });
         m.showMenuAsync({});
     }
     void preview(Graphics& g) {
@@ -854,7 +970,7 @@ private:
         shownName = name; pictureFor = "?";
         PopupMenu m;
         m.addSectionHeader(name);
-        m.addItem("Ganti gambar...", [this, name] { choose("*", false, [this, name](File src) {
+        m.addItem("Ganti gambar...", [this, name] { choose(pictures(), "*", false, [this, name](File src) {
             message = importPicture(src, pictureFile(name)) ? "Gambar disimpan" : "Format gambar tidak bisa dibaca";
             ImageCache::releaseUnusedImages(); pictureFor = "?"; }); });
         m.addItem("Hapus gambar", [this, name] { pictureFile(name).deleteFile(); pictureFor = "?"; });
@@ -880,7 +996,7 @@ private:
     }
     void unmute(int p) { e.power(p, true); if (faders[p]->getValue() <= -26) faders[p]->setValue(0); }
     StringArray plugins() { return vst3.searchPathsForPlugins(vst3.getDefaultLocationsToSearch(), true, false); }
-    static File vstFile(const String& path) { return file("PCASwam" + String::toHexString(path.hashCode64()) + ".txt"); }
+    static File vstFile(const String& path) { return keep("PCASwam" + String::toHexString(path.hashCode64()) + ".txt"); }
     static String stateOf(AudioPluginInstance& v) { MemoryBlock m; v.getStateInformation(m); return m.toBase64Encoding(); }
     static String keyOf(int p, const String& path, const String& state) { return String(p) + path + String::toHexString(state.hashCode64()); }
     AudioPluginInstance* fetch(int p, const String& path, const String& state) {
@@ -935,9 +1051,9 @@ private:
     static Rectangle<int> bankRect(int i) { return { 1050 + (i % 8) * 106, 440 + (i / 8) * 46, 104, 43 }; }
     // Bank 1 memakai nama file lama supaya simpanan yang sudah ada tetap terbaca.
     String setTag() const { return bankSet == 0 ? String() : "S" + String(bankSet + 1) + "_"; }
-    File bankFile(int i) const { return file("PCABank3_" + setTag() + String(i + 1) + ".txt"); }
-    File nameFile(int i) const { return file("PCABankName_" + setTag() + String(i + 1) + ".txt"); }
-    File titleFile() const { return file("PCABankTitle_" + String(bankSet + 1) + ".txt"); }
+    File bankFile(int i) const { return keep("PCABank3_" + setTag() + String(i + 1) + ".txt"); }
+    File nameFile(int i) const { return keep("PCABankName_" + setTag() + String(i + 1) + ".txt"); }
+    File titleFile() const { return keep("PCABankTitle_" + String(bankSet + 1) + ".txt"); }
     void showTitle() {
         const auto t = titleFile().loadFileAsString();
         bankTitle->setText(t.isNotEmpty() ? t : "Bank " + String(bankSet + 1), dontSendNotification);
@@ -1025,8 +1141,8 @@ private:
         }
         e.tempo = v[3].getIntValue(); e.split = v[4].getIntValue(); e.trans = v[5].getIntValue(); e.oct = v[6].getIntValue();
     }
-    void choose(const String& pattern, bool save, std::function<void(File)> done) {
-        chooser = std::make_unique<FileChooser>("Pilih file", File(), pattern);
+    void choose(const File& start, const String& pattern, bool save, std::function<void(File)> done) {
+        chooser = std::make_unique<FileChooser>("Pilih file", start, pattern);
         const int flags = FileBrowserComponent::canSelectFiles
             | (save ? FileBrowserComponent::saveMode | FileBrowserComponent::warnAboutOverwriting : FileBrowserComponent::openMode);
         chooser->launchAsync(flags, [done](const FileChooser& c) { if (c.getResult() != File()) done(c.getResult()); });
@@ -1091,7 +1207,7 @@ private:
 };
 
 struct Window : DocumentWindow {
-    Window() : DocumentWindow("PC Arranger Studio 0.9", Colours::black, allButtons) {
+    Window() : DocumentWindow("V Arranger", Colours::black, allButtons) {
         setUsingNativeTitleBar(true);
         setContentOwned(new Main(), true);
         setResizable(true, false);
