@@ -291,7 +291,7 @@ struct Skin { uint32 bg, panel, top, bottom, down, text, ink, mark, track; };
 static const Skin skins[] = {
     { 0xffb9b9b9, 0xffa6a6a6, 0xfff2f2f2, 0xffaeaeae, 0xffa8a8a8, 0xff111111, 0xff111111, 0xff3c3c3c, 0xff2e2e2e },   // silver
     { 0xff55585c, 0xff6b6f74, 0xffb4b8bd, 0xff787c82, 0xff6e7278, 0xff0c0c0c, 0xffffffff, 0xffe4e4e4, 0xff2a2a2a },   // abu-abu
-    { 0xff0b0b0b, 0xff1d1d1d, 0xff4a4a4a, 0xff222222, 0xff141414, 0xfff2f2f2, 0xfff2f2f2, 0xffbdbdbd, 0xff666666 } }; // hitam
+    { 0xff333849, 0xff333849, 0xff4a4a4a, 0xff222222, 0xff141414, 0xfff2f2f2, 0xfff2f2f2, 0xffbdbdbd, 0xff666666 } }; // hitam
 static int skinNo = 0;
 static const Skin& skin() { return skins[skinNo]; }
 
@@ -311,6 +311,12 @@ struct Silver : LookAndFeel_V4 {
     }
     void drawLinearSlider(Graphics& g, int x, int y, int w, int h, float pos, float lo, float hi,
                           const Slider::SliderStyle st, Slider& s) override {
+        if (s.getProperties().contains("scroll")) {   // slider geser tipis mixer
+            const float tw = w * 0.5f, tx = x + (float) (s.valueToProportionOfLength(s.getValue()) * (w - tw));
+            g.setColour(Colours::black.withAlpha(0.35f)); g.fillRoundedRectangle((float) x, y + h * 0.5f - 3, (float) w, 6.0f, 3.0f);
+            g.setColour(Colour(0xff1e88ff)); g.fillRoundedRectangle(tx, y + h * 0.5f - 4, tw, 8.0f, 4.0f);
+            return;
+        }
         if (!s.isVertical()) { LookAndFeel_V4::drawLinearSlider(g, x, y, w, h, pos, lo, hi, st, s); return; }
         const float cx = x + w * 0.42f, capW = jmin(52.0f, w * 0.5f), capH = jmin(64.0f, h * 0.3f);
         g.setColour(Colour(skin().mark)); g.setFont(Font(FontOptions(12.0f)));
@@ -444,11 +450,11 @@ struct LampButton : TextButton {
         g.setGradientFill(ColourGradient(Colour(0xff4a5064), 0, box.getY(), Colour(0xff1a1d27), 0, box.getBottom(), false));
         g.fillRoundedRectangle(box, 5.0f);
         g.setColour(Colour(0xff0c0e14)); g.drawRoundedRectangle(box, 5.0f, 1.5f);
-        const Colour c = active ? lit : lamp.darker(0.35f);
-        const auto led = box.withSizeKeepingCentre(box.getWidth() - 18.0f, 14.0f);
-        g.setColour(c.withAlpha(active ? 0.45f : 0.15f)); g.fillRoundedRectangle(led.expanded(6.0f), 8.0f);
+        const Colour c = active ? lit : lamp.darker(0.2f);
+        const Rectangle<float> led(box.getX() + 15.0f, box.getY() + 5.0f, box.getWidth() - 30.0f, 8.0f);
+        g.setColour(c.withAlpha(active ? 0.45f : 0.15f)); g.fillRoundedRectangle(led.expanded(3.0f), 6.0f);
         g.setColour(c); g.fillRoundedRectangle(led, 4.0f);
-        g.setColour(Colours::white.withAlpha(active ? 0.75f : 0.25f)); g.fillRoundedRectangle(led.reduced(6.0f, 4.0f), 3.0f);
+        g.setColour(Colours::white.withAlpha(active ? 0.45f : 0.15f)); g.fillRoundedRectangle(led.reduced(4.0f, 2.5f), 1.5f);
     }
 };
 
@@ -570,23 +576,30 @@ struct Canvas : Component, private Timer {
             PopupMenu m; const char* n[] = { "LEFT", "RH 1", "RH 2" };
             for (int p = 0; p < 3; ++p) if (e.vst[p]) m.addItem(String(n[p]) + ": " + e.vst[p]->getName(), [this, p] { editVst(p); });
             if (m.getNumItems() == 0) message = "Pilih VST dulu"; else m.showMenuAsync({}); });
-        for (int i = 0; i < 8; ++i) {
-            const int c = 128 + i * 236, ch = i == 1 ? 1 : i == 2 ? 2 : i == 7 ? 9 : -1;
-            btn("S", { c - 27, 600, 24, 24 }, [this] { soon(); });
-            auto* m = btn("M", { c + 3, 600, 24, 24 }, [] {});
-            auto* f = fader({ c - 60, 632, 120, 158 }, ch, 0);
+        mixScroll = slider({ 20, 576, 1868, 12 }, false);
+        mixScroll->getProperties().set("scroll", true);
+        mixScroll->setRange(0, numTracks - 8, 1);
+        mixScroll->onValueChange = [this] { mixOff = (int) mixScroll->getValue(); layoutMixer(); repaint(); };
+        for (int i = 0; i < numTracks; ++i) {
+            const int ch = i == 1 ? 1 : i == 2 ? 2 : i == 7 ? 9 : -1;
+            auto* sb = btn("S", { 0, 610, 24, 24 }, [this] { soon(); });
+            auto* m = btn("M", { 0, 610, 24, 24 }, [] {});
+            auto* f = fader({ 0, 640, 120, 156 }, ch, 0);
             m->onClick = [this, m, f, ch] {
                 if (ch < 0) { soon(); return; }
                 m->setToggleState(!m->getToggleState(), dontSendNotification);
                 e.setVolume(ch, m->getToggleState() ? -26.0f : (float) f->getValue()); };
+            soloB[i] = sb; muteB[i] = m; mixF[i] = f;
         }
+        layoutMixer();
         const char* parts[] = { "INTRO 1", "INTRO 2", "INTRO 3", "INTRO 4", "INTRO 5", "INTRO 6", "INTRO 7", "INTRO 8",
             "VAR 1", "VAR 2", "VAR 3", "VAR 4", "VAR 5", "VAR 6", "VAR 7", "VAR 8",
             "FILL 1", "FILL 2", "FILL 3", "FILL 4", "BREAK", "END 1", "END 2", "END 3", "END 4" };
         for (int i = 0; i < 25; ++i) {
             const int s = i == 0 ? Intro : i == 8 ? MainA : i == 9 ? MainB : i == 16 ? Fill : i == 21 ? Ending : -1;
-            const uint32 off = i < 8 ? 0xff27c4e8 : i < 16 ? 0xff3f63d8 : i < 20 ? 0xff8fd11f : i == 20 ? 0xffd43fc4 : 0xffd9d9e4;
-            const uint32 on = i < 8 ? 0xff6cf0ff : i < 16 ? 0xffffe63a : i < 20 ? 0xffc6ff45 : i == 20 ? 0xffff6cf0 : 0xffffffff;
+            // biru muda (intro), hijau muda (variation), kuning (fill), orange (break), merah hati (ending)
+            const uint32 off = i < 8 ? 0xff7fd4ff : i < 16 ? 0xff7ee87e : i < 20 ? 0xffffd800 : i == 20 ? 0xffff8c00 : 0xffc4143c;
+            const uint32 on  = i < 8 ? 0xffb8ecff : i < 16 ? 0xffb4ffb4 : i < 20 ? 0xffffff4d : i == 20 ? 0xffffab33 : 0xffff2d55;
             auto* b = partsB[i] = add(new LampButton(parts[i], Colour(off), Colour(on)), { 10 + i * 1888 / 25, 824, 73, 66 });
             b->onClick = [this, s] { if (s < 0) soon(); else if (e.playing) e.pending = s; else e.section = s; };
             if (s >= 0) secBtn[s] = b;
@@ -645,6 +658,10 @@ struct Canvas : Component, private Timer {
                                           { 1040, 372, 868, 196 }, { 10, 574, 1888, 224 } };
         g.setColour(Colour(skin().panel));
         for (auto& r : panels) g.fillRoundedRectangle(r.toFloat(), 6);
+        if (skinNo == 2) {   // garis tipis agar batas panel tetap terlihat
+            g.setColour(Colours::white.withAlpha(0.18f));
+            for (auto& r : panels) g.drawRoundedRectangle(r.toFloat(), 6.0f, 1.0f);
+        }
         g.setGradientFill(ColourGradient(Colour::fromHSV(hue, 0.85f, 0.2f, 1.0f), 490, 44, Colour::fromHSV(hue + 0.12f, 0.6f, 0.75f, 1.0f), 1536, 326, false));
         g.fillRect(490, 44, 1046, 282);
         for (int k = 0; k < numBars; ++k) {
@@ -670,7 +687,10 @@ struct Canvas : Component, private Timer {
         g.drawText("TEMPO " + String(e.tempo.load()), 660, 478, 98, 24, Justification::centred);
         g.drawText("MIDI: " + String(MidiInput::getAvailableDevices().size()) + " input", 1390, 6, 220, 26, Justification::right);
         const char* mx[] = { "Rhythm", "Bass", "Chord 1", "Chord 2", "Pad", "Phrase 1", "Phrase 2", "Drums" };
-        for (int i = 0; i < 8; ++i) g.drawText(mx[i], 68 + i * 236, 578, 120, 22, Justification::centred);
+        for (int i = 0; i < 8; ++i) {
+            const int t = mixOff + i;
+            g.drawText(t < 8 ? String(mx[t]) : "Track " + String(t + 1), 68 + i * 236, 589, 120, 20, Justification::centred);
+        }
         g.drawText("BANK MEMORIES", 1390, 374, 212, 28, Justification::centred);
     }
 
@@ -691,6 +711,8 @@ private:
     static constexpr int numBankSets = 32, numBars = 40, numActions = 47;
     TextButton *resetT, *stopB, *panicB, *partsB[25] {}, *skinB[3] {};
     Slider* eqF[6] {};
+    static constexpr int numTracks = 16;
+    Slider* mixScroll = nullptr; Slider* mixF[numTracks] {}; TextButton* soloB[numTracks] {}; TextButton* muteB[numTracks] {}; int mixOff = 0;
     static constexpr int numFolders = 6, maxSubs = 8;
     TextButton *folderB[numFolders] {}, *subB[maxSubs] {}, *styleB[16] {}, *eqBtn = nullptr;
     PopPanel eqPanel; OwnedArray<Slider> popEq;
@@ -816,8 +838,17 @@ private:
         for (auto* w : pageA) w->setVisible(!c);
         for (auto* w : pageB) w->setVisible(c);
         closePops();
-        if (!c) refreshStyles();
+        if (!c) { layoutMixer(); refreshStyles(); }
         repaint();
+    }
+    // hanya 8 track yang tampil; sisanya dilihat dengan menggeser slider
+    void layoutMixer() {
+        for (int i = 0; i < numTracks; ++i) {
+            const bool see = !creator && i >= mixOff && i < mixOff + 8;
+            const int c = 128 + (i - mixOff) * 236;
+            soloB[i]->setTopLeftPosition(c - 27, 610); muteB[i]->setTopLeftPosition(c + 3, 610); mixF[i]->setTopLeftPosition(c - 60, 640);
+            soloB[i]->setVisible(see); muteB[i]->setVisible(see); mixF[i]->setVisible(see);
+        }
     }
     void soon() { message = "Fitur ini belum tersedia"; }
     static File file(const String& n) { return File::getSpecialLocation(File::userApplicationDataDirectory).getChildFile(n); }
