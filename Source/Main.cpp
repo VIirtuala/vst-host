@@ -16,6 +16,14 @@ public:
     std::atomic<int> section { MainA }, pending { -1 }, root { 0 }, type { 0 }, tempo { 110 };
     std::atomic<bool> drum[2][3][16] {};
 
+    std::unique_ptr<AudioPluginInstance> vst;
+    MidiBuffer vmidi; AudioBuffer<float> vbuf; int block = 512;
+    void setVst(std::unique_ptr<AudioPluginInstance> p) {
+        if (p) p->prepareToPlay(rate, block);
+        { const ScopedLock l(lock); std::swap(vst, p); vmidi.clear(); }
+    }
+    StringArray presets() { const ScopedLock l(lock); StringArray a; if (font) for (int i = 0; i < tsf_get_presetcount(font); ++i) a.add(tsf_get_presetname(font, i)); return a; }
+    void setPreset(int ch, int index) { const ScopedLock l(lock); if (font && index >= 0) tsf_channel_set_presetindex(font, ch, index); }
     Engine() { resetPattern(); std::fill(sent, sent + 128, -1); }
     void setVolume(int ch, float db) {
         const ScopedLock l(lock);
@@ -25,6 +33,7 @@ public:
     void panic() {
         stop();
         const ScopedLock l(lock);
+        if (vst) vst->reset();
         held.clear();
         if (font) for (int c = 0; c < 10; ++c) tsf_channel_note_off_all(font, c);
     }
@@ -57,7 +66,6 @@ public:
         for (int c = 0; c < 10; ++c) setVolume(c, vol[c] > 0 ? Decibels::gainToDecibels(vol[c]) : -26.0f);
         return true;
     }
-    void setSound(int program) { const ScopedLock l(lock); if (font) tsf_channel_set_presetnumber(font, 0, program, 0); }
     void start() { const ScopedLock l(lock); step = 0; wait = 0; playing = true; }
     void stop()  { const ScopedLock l(lock); playing = false; pending = -1; release(); if (section == Intro || section == Ending || section == Fill) section = MainA; }
 
@@ -66,6 +74,8 @@ public:
         rate = d->getCurrentSampleRate();
         collector.reset(rate);
         tmp.resize(16384);
+        block = d->getCurrentBufferSizeSamples();
+        if (vst) vst->prepareToPlay(rate, block);
         if (font) tsf_set_output(font, TSF_STEREO_UNWEAVED, (int) rate, -6.0f);
     }
     void audioDeviceStopped() override {}
@@ -78,17 +88,26 @@ public:
         keys.processNextMidiBuffer(midi, 0, n, true);
         const ScopedLock l(lock);
         for (const auto meta : midi) handle(meta.getMessage());
-        if (font == nullptr || chans < 1) return;
+        if (chans < 1) return;
         for (int done = 0; done < n;) {
             if (playing && wait <= 0) tick();
             int len = jmin(n - done, 4096);
             if (playing) len = jmin(len, jmax(1, (int) std::ceil(wait)));
-            tsf_render_float(font, tmp.data(), len, 0);
-            FloatVectorOperations::copy(out[0] + done, tmp.data(), len);
-            if (chans > 1) FloatVectorOperations::copy(out[1] + done, tmp.data() + len, len);
+            if (font) {
+                tsf_render_float(font, tmp.data(), len, 0);
+                FloatVectorOperations::copy(out[0] + done, tmp.data(), len);
+                if (chans > 1) FloatVectorOperations::copy(out[1] + done, tmp.data() + len, len);
+            }
             if (playing) wait -= len;
             done += len;
         }
+        if (vst) {
+            vbuf.setSize(jmax(2, vst->getTotalNumInputChannels(), vst->getTotalNumOutputChannels()), n, false, false, true);
+            vbuf.clear();
+            vst->processBlock(vbuf, vmidi);
+            for (int c = 0; c < jmin(2, chans); ++c) FloatVectorOperations::addWithMultiply(out[c], vbuf.getReadPointer(c), vol[0], n);
+        }
+        vmidi.clear();
     }
 
 private:
@@ -111,21 +130,22 @@ private:
         const int k = m.getNoteNumber();
         if (m.isNoteOn()) {
             if (k < split) {
-                note(acmp ? 3 : 0, k, m.getFloatVelocity());
+                note(acmp || vol[3] > 0 ? 3 : 0, k, m.getFloatVelocity());
                 if (acmp) { held.addIfNotAlreadyThere(k); detect(); }
             } else {
                 sent[k] = jlimit(0, 127, k + trans + 12 * oct);
-                note(0, sent[k], m.getFloatVelocity());
+                if (vst) vmidi.addEvent(MidiMessage::noteOn(1, sent[k], m.getFloatVelocity()), 0);
+                else note(0, sent[k], m.getFloatVelocity());
                 note(4, sent[k], m.getFloatVelocity());
             }
         } else if (m.isNoteOff()) {
-            if (sent[k] >= 0) { off(0, sent[k]); off(4, sent[k]); sent[k] = -1; }
+            if (sent[k] >= 0) { vmidi.addEvent(MidiMessage::noteOff(1, sent[k]), 0); off(0, sent[k]); off(4, sent[k]); sent[k] = -1; }
             else { off(0, k); off(3, k); }
             if (held.contains(k)) {
                 held.removeFirstMatchingValue(k);
                 if (held.isEmpty() && syncStop && playing) { stop(); syncStart = true; }
             }
-        } else if (font && m.isController()) tsf_channel_midi_control(font, 0, m.getControllerNumber(), m.getControllerValue());
+        } else if (vmidi.addEvent(m, 0); font && m.isController()) tsf_channel_midi_control(font, 0, m.getControllerNumber(), m.getControllerValue());
         else if (font && m.isPitchWheel()) tsf_channel_set_pitchwheel(font, 0, m.getPitchWheelValue());
     }
     void detect() {
@@ -192,21 +212,63 @@ struct Silver : LookAndFeel_V4 {
     }
 };
 
+struct SplitKeys : MidiKeyboardComponent {
+    Engine& e;
+    SplitKeys(Engine& en) : MidiKeyboardComponent(en.keys, horizontalKeyboard), e(en) {}
+    void red(int n, Graphics& g, Rectangle<float> a) {
+        if (!e.acmp || n >= e.split) return;
+        g.setColour(Colours::red.withAlpha(0.45f)); g.fillRect(a.reduced(1));
+        if (n == e.split - 1) { g.setColour(Colours::red); g.fillRect(a.removeFromRight(4)); }
+    }
+    void drawWhiteNote(int n, Graphics& g, Rectangle<float> a, bool d, bool o, Colour l, Colour t) override {
+        MidiKeyboardComponent::drawWhiteNote(n, g, a, d, o, l, t); red(n, g, a); }
+    void drawBlackNote(int n, Graphics& g, Rectangle<float> a, bool d, bool o, Colour f) override {
+        MidiKeyboardComponent::drawBlackNote(n, g, a, d, o, f); red(n, g, a); }
+};
+
+struct Chip : TextButton {
+    std::function<void(juce::Point<int>)> dropped;
+    void mouseUp(const MouseEvent& ev) override { TextButton::mouseUp(ev); if (ev.mouseWasDraggedSinceMouseDown() && dropped) dropped(ev.getScreenPosition()); }
+};
+
+struct PluginWindow : DocumentWindow {
+    TextButton save { "SAVE - lalu seret ke Bank Memories" };
+    struct Body : Component {
+        std::unique_ptr<AudioProcessorEditor> ed; TextButton& b;
+        Body(AudioProcessorEditor* a, TextButton& t) : ed(a), b(t) { addAndMakeVisible(*ed); addAndMakeVisible(b); fit(); }
+        void fit() { setSize(jmax(320, ed->getWidth()), ed->getHeight() + 36); b.setBounds(0, 0, getWidth(), 34); ed->setTopLeftPosition(0, 36); }
+        void childBoundsChanged(Component* c) override { if (c == ed.get()) fit(); }
+    };
+    PluginWindow(AudioPluginInstance& p) : DocumentWindow(p.getName(), Colours::darkgrey, closeButton) {
+        setUsingNativeTitleBar(true);
+        AudioProcessorEditor* ed = p.hasEditor() ? p.createEditorIfNeeded() : nullptr;
+        if (ed == nullptr) ed = new GenericAudioProcessorEditor(p);
+        setContentOwned(new Body(ed, save), true);
+        centreWithSize(getWidth(), getHeight()); setVisible(true);
+    }
+    void closeButtonPressed() override { setVisible(false); }
+};
+
 struct Canvas : Component, private Timer {
     Engine& e; AudioDeviceManager& dm;
     Canvas(Engine& en, AudioDeviceManager& d) : e(en), dm(d) {
         setSize(1900, 912);
         page = false;
-        btn("< STYLE CREATOR", { 8, 2, 170, 34 }, [this] { show(true); });
+        btn("FILE", { 8, 2, 90, 34 }, [this] { fileMenu(); });
         btn("MIDI LEARN", { 1728, 2, 100, 34 }, [this] { soon(); });
-        btn("NEXT >", { 1832, 2, 62, 34 }, [this] { show(true); });
         btn("STYLE", { 16, 50, 450, 32 }, [] {});
         const char* cats[] = { "Pop", "Dangdut", "Jazz", "Latin", "Rock", "Gamelan" };
         for (int i = 0; i < 6; ++i) btn(cats[i], { 16, 83 + i * 28, 170, 26 }, [this] { soon(); });
         const char* st[] = { "8 Beat", "16 Beat", "Ballad", "Pop Rock", "Dance Pop", "Soft Pop", "Funky Pop", "Disco",
             "8 Beat II", "16 Beat II", "Ballad II", "Pop Rock II", "Dance Pop II", "Soft Pop II", "Funky Pop II", "Disco II" };
-        for (int i = 0; i < 16; ++i) btn(st[i], { 191 + (i % 4) * 69, 83 + (i / 4) * 70, 66, 67 }, [this, i] { if (i) soon(); });
-        for (int i = 0; i < 3; ++i) fader({ 1590 + i * 115, 76, 56, 275 }, i == 0 ? 3 : i == 1 ? 0 : 4, i == 1 ? 0 : -26);
+        for (int i = 0; i < 16; ++i) {
+            const String name(st[i]);
+            btn(name, { 191 + (i % 4) * 69, 83 + (i / 4) * 70, 66, 46 }, [this, name] { useStyle(name); });
+            btn("Edit", { 191 + (i % 4) * 69, 130 + (i / 4) * 70, 66, 20 }, [this, name] { useStyle(name); show(true); });
+        }
+        for (int i = 0; i < 3; ++i) faders[i] = fader({ 1590 + i * 115, 90, 56, 260 }, i == 0 ? 3 : i == 1 ? 0 : 4, i == 1 ? 0 : -26);
+        const char* parts3[] = { "LEFT", "RH 1", "RH 2" };
+        for (int i = 0; i < 3; ++i) partB[i] = btn(parts3[i], { 1564 + i * 111, 46, 108, 32 }, [this, i] { pickInstrument(i); });
         auto* sp = slider({ 90, 395, 910, 28 }, false);
         sp->setRange(36, 84, 1); sp->setValue(e.split.load());
         sp->onValueChange = [this, sp] { e.split = (int) sp->getValue(); };
@@ -224,18 +286,19 @@ struct Canvas : Component, private Timer {
         btn("PANIC", { 952, 432, 62, 30 }, [this] { e.panic(); });
         saveB = btn("SAVE", { 1852, 394, 46, 30 }, [this] { saving = !saving; });
         for (int i = 0; i < 16; ++i) btn(String(i + 1), { 1046 + i * 54, 426, 50, 32 }, [this, i] { bank(i); });
-        btn("MIDI / AUDIO", { 1050, 466, 415, 32 }, [this] {
+        btn("MIDI / AUDIO", { 102, 2, 170, 34 }, [this] {
             DialogWindow::LaunchOptions o;
             auto* p = new AudioDeviceSelectorComponent(dm, 0, 0, 2, 2, true, false, true, false);
             p->setSize(520, 440);
             o.content.setOwned(p); o.dialogTitle = "Audio / MIDI"; o.launchAsync(); });
-        btn("SOUNDFONT", { 1482, 466, 415, 32 }, [this] { choose("*.sf2", false, [this](File f) { loadFont(f); }); });
-        sound = add(new ComboBox(), { 1300, 190, 220, 32 });
-        const char* names[] = { "Grand Piano", "Electric Piano", "Organ", "Nylon Guitar", "Strings", "Brass", "Flute" };
-        const int prog[] = { 0, 4, 16, 24, 48, 61, 73 };
-        for (int i = 0; i < 7; ++i) sound->addItem(names[i], prog[i] + 1);
-        sound->setSelectedId(1, dontSendNotification);
-        sound->onChange = [this] { e.setSound(sound->getSelectedId() - 1); };
+        btn("VST", { 1482, 466, 300, 32 }, [this] { vstMenu(); });
+        btn("EDIT VST", { 1786, 466, 111, 32 }, [this] { editVst(); });
+        chip = add(new Chip(), { 1050, 466, 415, 32 });
+        chip->setButtonText("Belum ada VST");
+        chip->dropped = [this](juce::Point<int> screen) {
+            const auto p = getLocalPoint(nullptr, screen);
+            for (int i = 0; i < 16; ++i) if (Rectangle<int>(1046 + i * 54, 426, 50, 32).contains(p)) store(i);
+        };
         for (int i = 0; i < 8; ++i) {
             const int x = 100 + i * 237, ch = i == 1 ? 1 : i == 2 ? 2 : i == 7 ? 9 : -1;
             btn("S", { x, 544, 24, 24 }, [this] { soon(); });
@@ -261,9 +324,9 @@ struct Canvas : Component, private Timer {
             const auto t = f.loadFileAsString(); int i = 0;
             if (t.length() >= 96) for (auto& v : e.drum) for (auto& r : v) for (auto& b : r) b = t[i++] == '1';
             shown = -1; }); });
-        btn("Simpan Style", { 204, 50, 180, 40 }, [this] { choose("*.pcstyle", true, [this](File f) {
-            String t; for (auto& v : e.drum) for (auto& r : v) for (auto& b : r) t << (b ? '1' : '0');
-            f.withFileExtension("pcstyle").replaceWithText(t); }); });
+        btn("Simpan Style", { 204, 50, 180, 40 }, [this] {
+            if (styleName.isNotEmpty()) savePattern(styleFile(styleName));
+            else choose("*.pcstyle", true, [this](File f) { savePattern(f.withFileExtension("pcstyle")); }); });
         btn("Reset Pola", { 392, 50, 180, 40 }, [this] { e.resetPattern(); shown = -1; });
         btn("START / STOP", { 600, 50, 180, 40 }, [this] { if (e.playing) e.stop(); else e.start(); });
         btn("Main A", { 788, 50, 120, 40 }, [this] { if (e.playing) e.pending = MainA; else e.section = MainA; });
@@ -305,11 +368,7 @@ struct Canvas : Component, private Timer {
         g.setColour(Colour(0xff43201c)); g.fillRect(490, 326, 1046, 38);
         g.setColour(Colours::white);
         g.drawText(info, 500, 334, 1020, 24, Justification::left);
-        g.drawRect(1294, 166, 232, 138, 2);
-        g.drawText("RH 1", 1294, 240, 232, 30, Justification::centred);
         g.setColour(Colour(0xff111111));
-        const char* f[] = { "LEFT", "RH 1", "RH 2" };
-        for (int i = 0; i < 3; ++i) g.drawText(f[i], 1578 + i * 115, 46, 80, 24, Justification::centred);
         g.drawText("SPLIT " + MidiMessage::getMidiNoteName(e.split, true, true, 4), 14, 396, 76, 24, Justification::left);
         g.drawText("TRANS " + String(e.trans.load()), 396, 434, 70, 24, Justification::centred);
         g.drawText("OCT " + String(e.oct.load()), 524, 434, 62, 24, Justification::centred);
@@ -321,12 +380,17 @@ struct Canvas : Component, private Timer {
     }
 
 private:
-    MidiKeyboardComponent keyboard { e.keys, MidiKeyboardComponent::horizontalKeyboard };
+    SplitKeys keyboard { e };
+    Slider* faders[3] {}; TextButton* partB[3] {}; Chip* chip = nullptr;
+    int inst[3] { -1, -1, -1 };
+    String styleName, vstPath;
+    VST3PluginFormat vst3;
+    std::unique_ptr<PluginWindow> editor;
+    MemoryBlock snapshot;
     OwnedArray<Component> widgets; Array<Component*> pageA, pageB;
     TextButton *acmp, *syncA, *syncB, *play, *saveB, *secBtn[5] {};
     ToggleButton* grid[3][16];
-    ComboBox* sound;
-    std::unique_ptr<FileChooser> chooser;
+        std::unique_ptr<FileChooser> chooser;
     String message, info;
     bool page = false, creator = false, saving = false;
     int shown = -1;
@@ -357,23 +421,98 @@ private:
     static File file(const String& n) { return File::getSpecialLocation(File::userApplicationDataDirectory).getChildFile(n); }
     void loadFont(const File& f) {
         const bool ok = e.load(f);
-        if (ok) { file("PCArrangerSF2.txt").replaceWithText(f.getFullPathName()); e.setSound(sound->getSelectedId() - 1); }
+        if (ok) { file("PCArrangerSF2.txt").replaceWithText(f.getFullPathName()); for (int p = 0; p < 3; ++p) setInstrument(p, inst[p]); }
         message = ok ? "SoundFont: " + f.getFileName() : String("Gagal memuat SoundFont");
     }
-    void bank(int i) {
-        StringArray lines; lines.addLines(file("VAbanks.txt").loadFileAsString());
-        while (lines.size() < 16) lines.add({});
-        if (saving) {
-            lines.set(i, String(sound->getSelectedId()) + " " + String(e.tempo.load()) + " " + String(e.split.load())
-                         + " " + String(e.trans.load()) + " " + String(e.oct.load()));
-            file("VAbanks.txt").replaceWithText(lines.joinIntoString("\n"));
-            saving = false; message = "Tersimpan di bank " + String(i + 1);
-            return;
+    static File styleFile(const String& n) { auto d = file("PCArrangerStyles"); d.createDirectory(); return d.getChildFile(n + ".pcstyle"); }
+    void savePattern(const File& f) {
+        String t; for (auto& v : e.drum) for (auto& r : v) for (auto& b : r) t << (b ? '1' : '0');
+        f.replaceWithText(t); message = "Style tersimpan";
+    }
+    void loadPattern(const File& f) {
+        const auto t = f.loadFileAsString(); int i = 0;
+        if (t.length() >= 96) for (auto& v : e.drum) for (auto& r : v) for (auto& b : r) b = t[i++] == '1';
+        shown = -1;
+    }
+    void useStyle(const String& n) { styleName = n; e.resetPattern(); shown = -1; loadPattern(styleFile(n)); message = "Style: " + n; }
+    void fileMenu() {
+        PopupMenu m;
+        m.addItem("New Style", [this] { styleName.clear(); for (auto& v : e.drum) for (auto& r : v) for (auto& b : r) b = false; shown = -1; show(true); });
+        m.addItem("Open Style...", [this] { choose("*.pcstyle", false, [this](File f) { styleName.clear(); loadPattern(f); }); });
+        m.addItem("Load SoundFont...", [this] { choose("*.sf2", false, [this](File f) { loadFont(f); }); });
+        m.showMenuAsync({});
+    }
+    void setInstrument(int part, int index) {
+        const int ch[] = { 3, 0, 4 };
+        inst[part] = index; e.setPreset(ch[part], index);
+        const auto names = e.presets();
+        const char* label[] = { "LEFT", "RH 1", "RH 2" };
+        partB[part]->setButtonText(String(label[part]) + (isPositiveAndBelow(index, names.size()) ? "\n" + names[index] : String()));
+    }
+    void pickInstrument(int part) {
+        const auto names = e.presets();
+        if (names.isEmpty()) { message = "Muat SoundFont dulu: FILE > Load SoundFont"; return; }
+        PopupMenu m;
+        for (int a = 0; a < names.size(); a += 16) {
+            PopupMenu g;
+            for (int i = a; i < jmin(a + 16, names.size()); ++i)
+                g.addItem(names[i], true, i == inst[part], [this, part, i] {
+                    setInstrument(part, i); if (faders[part]->getValue() <= -26) faders[part]->setValue(0); });
+            m.addSubMenu(String(a + 1) + " - " + names[a], g);
         }
-        auto v = StringArray::fromTokens(lines[i], false);
-        if (v.size() < 5) { message = "Bank kosong"; return; }
-        sound->setSelectedId(v[0].getIntValue());
-        e.tempo = v[1].getIntValue(); e.split = v[2].getIntValue(); e.trans = v[3].getIntValue(); e.oct = v[4].getIntValue();
+        m.showMenuAsync(PopupMenu::Options().withTargetComponent(partB[part]));
+    }
+    bool loadVst(const String& path) {
+        OwnedArray<PluginDescription> found; vst3.findAllTypesForFile(found, path);
+        AudioPluginFormatManager fm; fm.addFormat(new VST3PluginFormat());
+        String error = "bukan VST3 yang valid";
+        for (auto* d : found) if (d->isInstrument) {
+            if (auto p = fm.createPluginInstance(*d, 44100, e.block, error)) {
+                editor.reset(); snapshot.reset(); vstPath = path;
+                chip->setButtonText(":: " + p->getName() + " (seret ke bank)");
+                message = "VST aktif: " + p->getName();
+                e.setVst(std::move(p)); return true;
+            }
+        }
+        message = "Gagal memuat VST: " + error; return false;
+    }
+    void removeVst() { editor.reset(); e.setVst(nullptr); vstPath.clear(); snapshot.reset(); chip->setButtonText("Belum ada VST"); }
+    void vstMenu() {
+        PopupMenu m;
+        m.addItem("Tanpa VST (pakai SoundFont)", [this] { removeVst(); });
+        m.addSeparator();
+        for (auto& path : vst3.searchPathsForPlugins(vst3.getDefaultLocationsToSearch(), true, false))
+            m.addItem(File(path).getFileNameWithoutExtension(), [this, path] { loadVst(path); });
+        m.showMenuAsync(PopupMenu::Options().withMaximumNumColumns(4));
+    }
+    void editVst() {
+        if (!e.vst) { message = "Pilih VST dulu"; return; }
+        if (!editor) {
+            editor = std::make_unique<PluginWindow>(*e.vst);
+            editor->save.onClick = [this] { snapshot.reset(); e.vst->getStateInformation(snapshot); message = "Tersimpan. Seret nama VST ke nomor bank"; };
+        }
+        editor->setVisible(true); editor->toFront(true);
+    }
+    void store(int i) {
+        MemoryBlock state = snapshot;
+        if (e.vst && state.isEmpty()) e.vst->getStateInformation(state);
+        StringArray v { String(inst[0]), String(inst[1]), String(inst[2]), String(e.tempo.load()), String(e.split.load()),
+                        String(e.trans.load()), String(e.oct.load()), vstPath, state.toBase64Encoding() };
+        file("PCABank" + String(i + 1) + ".txt").replaceWithText(v.joinIntoString("\n"));
+        saving = false; message = "Tersimpan di bank " + String(i + 1);
+    }
+    void bank(int i) {
+        if (saving) { store(i); return; }
+        StringArray v; v.addLines(file("PCABank" + String(i + 1) + ".txt").loadFileAsString());
+        if (v.size() < 7) { message = "Bank kosong"; return; }
+        for (int p = 0; p < 3; ++p) setInstrument(p, v[p].getIntValue());
+        e.tempo = v[3].getIntValue(); e.split = v[4].getIntValue(); e.trans = v[5].getIntValue(); e.oct = v[6].getIntValue();
+        if (v[7].isEmpty()) removeVst();
+        else if (v[7] == vstPath || loadVst(v[7])) {
+            MemoryBlock state;
+            if (state.fromBase64Encoding(v[8])) e.vst->setStateInformation(state.getData(), (int) state.getSize());
+            snapshot = state;
+        }
     }
     void choose(const String& pattern, bool save, std::function<void(File)> done) {
         chooser = std::make_unique<FileChooser>("Pilih file", File(), pattern);
@@ -397,6 +536,7 @@ private:
             for (int r = 0; r < 3; ++r)
                 for (int n = 0; n < 16; ++n) grid[r][n]->setToggleState(e.drum[v][r][n], dontSendNotification);
         }
+        keyboard.repaint();
         repaint();
     }
 };
@@ -405,7 +545,8 @@ class Main : public Component {
 public:
     Main() {
         setLookAndFeel(&look);
-        dm.initialiseWithDefaultDevices(0, 2);
+        auto xml = parseXML(settings());
+        dm.initialise(0, 2, xml.get(), true);
         for (auto& d : MidiInput::getAvailableDevices()) dm.setMidiInputDeviceEnabled(d.identifier, true);
         dm.addMidiInputDeviceCallback({}, &e.collector);
         dm.addAudioCallback(&e);
@@ -414,11 +555,13 @@ public:
         setSize(1240, 595);
     }
     ~Main() override {
+        if (auto xml = dm.createStateXml()) xml->writeTo(settings());
         dm.removeAudioCallback(&e); dm.removeMidiInputDeviceCallback({}, &e.collector);
         canvas.reset(); setLookAndFeel(nullptr);
     }
     void resized() override { canvas->setTransform(AffineTransform::scale(getWidth() / 1900.0f, getHeight() / 912.0f)); }
 private:
+    static File settings() { return File::getSpecialLocation(File::userApplicationDataDirectory).getChildFile("PCAAudio.xml"); }
     Silver look;
     Engine e;
     AudioDeviceManager dm;
@@ -426,7 +569,7 @@ private:
 };
 
 struct Window : DocumentWindow {
-    Window() : DocumentWindow("VA Arranger 0.9", Colours::black, allButtons) {
+    Window() : DocumentWindow("PC Arranger Studio 0.9", Colours::black, allButtons) {
         setUsingNativeTitleBar(true);
         setContentOwned(new Main(), true);
         setResizable(true, false);
