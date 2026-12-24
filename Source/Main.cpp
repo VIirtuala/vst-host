@@ -1,6 +1,8 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 #define TSF_IMPLEMENTATION
 #include <tsf.h>
+#include <bitset>
+#include <complex>
 using namespace juce;
 
 enum Section { Intro, MainA, MainB, Fill, Ending };
@@ -20,7 +22,8 @@ public:
     MidiBuffer vmidi[3]; AudioBuffer<float> vbuf; int block = 512;
     std::atomic<int> exprCC[3], exprVal[3], wire[3][2];
     std::atomic<bool> on[3];
-    int rightHeld = 0;
+    std::bitset<128> down;
+    float ring[2048] {}; std::atomic<int> ringPos { 0 };
     std::atomic<bool> learning[3];
     std::atomic<float> energy[12] {};
     void quiet(int p) {
@@ -38,7 +41,7 @@ public:
         if (!b) { quiet(p); if (font) tsf_channel_note_off_all(font, ch[p]); }
     }
     void part(int p, int ch, const MidiMessage& m) {
-        if (vst[p]) { vmidi[p].addEvent(m, 0); if (m.isNoteOn()) energy[m.getNoteNumber() % 12] = m.getFloatVelocity(); }
+        if (vst[p]) { auto c = m; c.setChannel(1); vmidi[p].addEvent(c, 0); if (m.isNoteOn()) energy[m.getNoteNumber() % 12] = m.getFloatVelocity(); }
         else note(ch, m.getNoteNumber(), m.getFloatVelocity());
     }
     StringArray presets() { const ScopedLock l(lock); StringArray a; if (font) for (int i = 0; i < tsf_get_presetcount(font); ++i) a.add(tsf_get_presetname(font, i)); return a; }
@@ -53,7 +56,7 @@ public:
         stop();
         const ScopedLock l(lock);
         for (int p = 0; p < 3; ++p) quiet(p);
-        rightHeld = 0;
+        down.reset();
         held.clear();
         if (font) for (int c = 0; c < 10; ++c) tsf_channel_note_off_all(font, c);
     }
@@ -135,6 +138,7 @@ public:
             }
             vmidi[p].clear();
         }
+        for (int i = 0; i < n; ++i) { const int w = ringPos; ring[w] = 0.5f * (out[0][i] + out[chans > 1 ? 1 : 0][i]); ringPos = (w + 1) % 2048; }
     }
 
 private:
@@ -156,13 +160,13 @@ private:
     void handle(const MidiMessage& m) {
         const int k = m.getNoteNumber();
         if (m.isNoteOn()) {
+            down.set(k);
             if (k < split) {
                 if (on[0]) part(0, 3, m); else if (!acmp && on[1]) part(1, 0, m);
                 if (acmp) { held.addIfNotAlreadyThere(k); detect(); }
             } else {
                 sent[k] = jlimit(0, 127, k + trans + 12 * oct);
                 auto t = m; t.setNoteNumber(sent[k]);
-                ++rightHeld;
                 if (on[1]) part(1, 0, t);
                 if (on[2]) part(2, 4, t);
             }
@@ -170,7 +174,11 @@ private:
             const int key = sent[k] >= 0 ? sent[k] : k;
             for (auto& b : vmidi) b.addEvent(MidiMessage::noteOff(1, key), 0);
             off(0, key); off(3, key); off(4, key);
-            if (sent[k] >= 0 && --rightHeld <= 0) { rightHeld = 0; for (int p = 1; p < 3; ++p) quiet(p); }
+            down.reset(k);
+            bool low = false, high = false;
+            for (int i = 0; i < 128; ++i) if (down[i]) (i < split ? low : high) = true;
+            if (!low) { quiet(0); for (int i = 0; i < split; ++i) vmidi[1].addEvent(MidiMessage::noteOff(1, i), 0); }
+            if (!high) { quiet(2); if (acmp || !low) quiet(1); }
             sent[k] = -1;
             if (held.contains(k)) {
                 held.removeFirstMatchingValue(k);
@@ -261,7 +269,9 @@ struct SplitKeys : MidiKeyboardComponent {
 
 struct Chip : TextButton {
     std::function<void(juce::Point<int>)> dropped;
-    void mouseUp(const MouseEvent& ev) override { TextButton::mouseUp(ev); if (ev.mouseWasDraggedSinceMouseDown() && dropped) dropped(ev.getScreenPosition()); }
+    std::function<void()> right;
+    void mouseDown(const MouseEvent& ev) override { if (ev.mods.isPopupMenu()) { if (right) right(); } else TextButton::mouseDown(ev); }
+    void mouseUp(const MouseEvent& ev) override { if (ev.mods.isPopupMenu()) return; TextButton::mouseUp(ev); if (ev.mouseWasDraggedSinceMouseDown() && dropped) dropped(ev.getScreenPosition()); }
 };
 
 struct Wiring : Component {
@@ -445,10 +455,12 @@ struct Canvas : Component, private Timer {
         for (auto& r : panels) g.fillRoundedRectangle(r.toFloat(), 6);
         g.setGradientFill(ColourGradient(Colour::fromHSV(hue, 0.85f, 0.2f, 1.0f), 490, 44, Colour::fromHSV(hue + 0.12f, 0.6f, 0.75f, 1.0f), 1536, 326, false));
         g.fillRect(490, 44, 1046, 282);
-        for (int k = 0; k < 12; ++k) {
-            const float h = 4 + bars[k] * 240;
-            g.setColour(Colour::fromHSV(k / 12.0f, 0.9f, 1.0f, 0.9f)); g.fillRect(510 + k * 52.0f, 316 - h, 40.0f, h);
-        }
+        for (int k = 0; k < 24; ++k)
+            for (int seg = 0; seg < 20; ++seg) {
+                const bool lit = seg < roundToInt(bars[k] * 20);
+                g.setColour(Colour::fromHSV(seg < 12 ? 0.33f : seg < 16 ? 0.15f : 0.0f, 0.95f, 1.0f, lit ? 0.95f : 0.12f));
+                g.fillRect(505 + k * 26.0f, 310 - seg * 12.0f, 22.0f, 9.0f);
+            }
         preview(g);
         g.setColour(Colour(0xff43201c)); g.fillRect(490, 326, 1046, 38);
         g.setColour(Colours::white);
@@ -472,9 +484,9 @@ private:
     VST3PluginFormat vst3;
     std::map<String, std::unique_ptr<AudioPluginInstance>> pool;
     std::unique_ptr<PluginWindow> editor[3];
-    Image picture; String pictureFor { "?" };
+    Image picture; String pictureFor { "?" }, shownName;
     std::unique_ptr<Viewport> list;
-    bool locked[3] {}; float hue = 0.0f, bars[12] {};
+    bool locked[3] {}; float hue = 0.0f, bars[24] {};
     OwnedArray<Component> widgets; Array<Component*> pageA, pageB;
     TextButton *acmp, *syncA, *syncB, *play, *saveB, *secBtn[5] {};
     ToggleButton* grid[3][16];
@@ -531,18 +543,17 @@ private:
         m.showMenuAsync({});
     }
     void preview(Graphics& g) {
-        const String n = partName[1].toLowerCase();
+        const String title = shownName.isNotEmpty() ? shownName : partName[1];
+        const String n = title.toLowerCase();
         auto has = [&n](const char* words) { for (auto& w : StringArray::fromTokens(words, false)) if (n.contains(w)) return true; return false; };
-        const auto folder = File::getSpecialLocation(File::userDocumentsDirectory).getChildFile("PC Arranger Gambar");
-        folder.createDirectory();
-        if (partName[1] != pictureFor) {
-            pictureFor = partName[1]; picture = {};
-            for (auto& f : folder.findChildFiles(File::findFiles, false, "*.png;*.jpg;*.jpeg"))
-                if (n.contains(f.getFileNameWithoutExtension().toLowerCase())) { picture = ImageCache::getFromFile(f); break; }
+        if (title != pictureFor) {
+            pictureFor = title; picture = ImageFileFormat::loadFrom(pictureFile(title));
+            if (picture.isNull()) for (auto& f : pictures().findChildFiles(File::findFiles, false, "*.png;*.jpg;*.jpeg;*.gif"))
+                if (n.contains(f.getFileNameWithoutExtension().toLowerCase())) { picture = ImageFileFormat::loadFrom(f); break; }
         }
         if (picture.isValid()) {
             g.drawImageWithin(picture, 1140, 56, 390, 225, RectanglePlacement::centred);
-            g.setColour(Colours::white); g.drawText(partName[1], 1180, 290, 340, 28, Justification::centred);
+            g.setColour(Colours::white); g.drawText(title, 1180, 290, 340, 28, Justification::centred);
             return;
         }
         Path p;
@@ -558,7 +569,7 @@ private:
         g.setGradientFill(ColourGradient(Colour(0xfffff0b0), 1250, 90, Colour(0xff9a5a10), 1450, 260, false));
         g.fillPath(p, t);
         if (keys) for (int i = 0; i < 14; ++i) { g.setColour(Colours::white); Path k; k.addRectangle(14 + i * 17.0f, 110, 15, 52); g.fillPath(k, t); }
-        g.setColour(Colours::white); g.drawText(partName[1], 1180, 290, 340, 28, Justification::centred);
+        g.setColour(Colours::white); g.drawText(title, 1180, 290, 340, 28, Justification::centred);
     }
     void refresh(int p) {
         const char* label[] = { "LEFT", "RH 1", "RH 2" };
@@ -570,18 +581,44 @@ private:
         const int ch[] = { 3, 0, 4 };
         inst[p] = index; e.setPreset(ch[p], index); refresh(p);
     }
-    void pickInstrument(int p) {
-        const auto names = e.presets();
-        PopupMenu m, v;
-        for (int a = 0; a < names.size(); a += 16) {
-            PopupMenu g;
-            for (int i = a; i < jmin(a + 16, names.size()); ++i)
-                g.addItem(names[i], [this, p, i] { removeVst(p); setInstrument(p, i); unmute(p); });
-            m.addSubMenu("SoundFont: " + names[a], g);
+    void pickInstrument(int p) { openList(p); }
+    static File pictures() { auto d = File::getSpecialLocation(File::userDocumentsDirectory).getChildFile("PC Arranger Gambar"); d.createDirectory(); return d; }
+    static File pictureFile(const String& n) { return pictures().getChildFile(File::createLegalFileName(n.toLowerCase()) + ".png"); }
+    static bool importPicture(const File& from, const File& to) {
+        auto quoted = [](const File& x) { return "'" + x.getFullPathName().replace("'", "''") + "'"; };
+        const String script = "Add-Type -AssemblyName PresentationCore; $i=[IO.File]::OpenRead(" + quoted(from) + "); "
+            "$d=[Windows.Media.Imaging.BitmapDecoder]::Create($i,'None','OnLoad'); $e=New-Object Windows.Media.Imaging.PngBitmapEncoder; "
+            "$e.Frames.Add($d.Frames[0]); $o=[IO.File]::Create(" + quoted(to) + "); $e.Save($o); $o.Close(); $i.Close()";
+        ChildProcess c;
+        return c.start(StringArray { "powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", script })
+            && c.waitForProcessToFinish(15000) && c.getExitCode() == 0;
+    }
+    void pictureMenu(const String& name) {
+        shownName = name; pictureFor = "?";
+        PopupMenu m;
+        m.addSectionHeader(name);
+        m.addItem("Ganti gambar...", [this, name] { choose("*", false, [this, name](File src) {
+            message = importPicture(src, pictureFile(name)) ? "Gambar disimpan" : "Format gambar tidak bisa dibaca";
+            ImageCache::releaseUnusedImages(); pictureFor = "?"; }); });
+        m.addItem("Hapus gambar", [this, name] { pictureFile(name).deleteFile(); pictureFor = "?"; });
+        m.showMenuAsync({});
+    }
+    void spectrum() {
+        std::vector<std::complex<float>> x(2048);
+        const int start = e.ringPos;
+        for (int i = 0; i < 2048; ++i) x[i] = e.ring[(start + i) % 2048] * (0.5f - 0.5f * std::cos(MathConstants<float>::twoPi * i / 2047));
+        for (int i = 1, j = 0; i < 2048; ++i) { int bit = 1024; for (; j & bit; bit >>= 1) j ^= bit; j ^= bit; if (i < j) std::swap(x[i], x[j]); }
+        for (int len = 2; len <= 2048; len <<= 1) {
+            const auto step = std::polar(1.0f, -MathConstants<float>::twoPi / len);
+            for (int i = 0; i < 2048; i += len) { std::complex<float> w(1); for (int j = 0; j < len / 2; ++j, w *= step) {
+                const auto a = x[i + j], b = x[i + j + len / 2] * w; x[i + j] = a + b; x[i + j + len / 2] = a - b; } }
         }
-        for (auto& path : plugins()) v.addItem(File(path).getFileNameWithoutExtension(), [this, p, path] { loadVst(p, path); });
-        m.addSubMenu("VST", v);
-        m.showMenuAsync(PopupMenu::Options().withTargetComponent(partB[p]));
+        for (int k = 0; k < 24; ++k) {
+            const int lo = (int) (2.0f * std::pow(350.0f, k / 24.0f)), hi = jmax(lo + 1, (int) (2.0f * std::pow(350.0f, (k + 1) / 24.0f)));
+            float peak = 0; for (int b = lo; b < hi; ++b) peak = jmax(peak, std::abs(x[b]) / 512.0f);
+            const float level = jlimit(0.0f, 1.0f, (Decibels::gainToDecibels(peak) + 60.0f) / 60.0f);
+            bars[k] = jmax(level, bars[k] - 0.05f);
+        }
     }
     void unmute(int p) { e.power(p, true); if (faders[p]->getValue() <= -26) faders[p]->setValue(0); }
     StringArray plugins() { return vst3.searchPathsForPlugins(vst3.getDefaultLocationsToSearch(), true, false); }
@@ -637,24 +674,25 @@ private:
         }
         editor[p]->setVisible(true); editor[p]->toFront(true);
     }
-    void toggleList() {
-        if (list) { list.reset(); return; }
+    void toggleList() { if (list) list.reset(); else openList(1); }
+    void openList(int part) {
         list = std::make_unique<Viewport>();
         auto* holder = new Component();
-        const auto found = plugins();
-        holder->setSize(460, jmax(34, found.size() * 34));
-        for (int i = 0; i < found.size(); ++i) {
-            const String path = found[i];
-            auto* c = new Chip(); c->setButtonText(File(path).getFileNameWithoutExtension());
-            c->setBounds(0, i * 34, 460, 32); holder->addAndMakeVisible(c);
-            c->onClick = [this, path] { loadVst(1, path); };
-            c->dropped = [this, path](juce::Point<int> screen) {
+        int rows = 0;
+        auto row = [&](const String& name, std::function<bool()> pick) {
+            auto* c = new Chip(); c->setButtonText(name); c->setBounds(0, rows++ * 34, 440, 32); holder->addAndMakeVisible(c);
+            c->onClick = [this, pick, name] { pick(); shownName.clear(); };
+            c->right = [this, name] { pictureMenu(name); };
+            c->dropped = [this, pick](juce::Point<int> screen) {
                 const auto at = getLocalPoint(nullptr, screen);
-                for (int b = 0; b < 16; ++b) if (Rectangle<int>(1046 + b * 54, 426, 50, 32).contains(at) && loadVst(1, path)) store(b);
+                for (int b = 0; b < 16; ++b) if (Rectangle<int>(1046 + b * 54, 426, 50, 32).contains(at) && pick()) store(b);
             };
-        }
-        if (found.isEmpty()) message = "Tidak ada VST3 ditemukan";
-        list->setViewedComponent(holder, true); addAndMakeVisible(*list); list->setBounds(1060, 44, 480, 340);
+        };
+        for (auto& path : plugins()) row(File(path).getFileNameWithoutExtension(), [this, part, path] { return loadVst(part, path); });
+        const auto names = e.presets();
+        for (int i = 0; i < names.size(); ++i) row(names[i], [this, part, i] { removeVst(part); setInstrument(part, i); unmute(part); return true; });
+        holder->setSize(440, jmax(34, rows * 34));
+        list->setViewedComponent(holder, true); addAndMakeVisible(*list); list->setBounds(12, 44, 458, 340);
     }
     void store(int i) {
         StringArray v { String(inst[0]), String(inst[1]), String(inst[2]), String(e.tempo.load()), String(e.split.load()), String(e.trans.load()), String(e.oct.load()) };
@@ -709,7 +747,7 @@ private:
             for (int r = 0; r < 3; ++r)
                 for (int n = 0; n < 16; ++n) grid[r][n]->setToggleState(e.drum[v][r][n], dontSendNotification);
         }
-        for (int k = 0; k < 12; ++k) { bars[k] = jmax(bars[k] * 0.82f, e.energy[k].load()); e.energy[k] = 0.0f; }
+        spectrum();
         for (int p = 0; p < 3; ++p) if (editor[p]) {
             const String cc = e.exprCC[p] < 0 ? String("-") : String(e.exprCC[p].load());
             editor[p]->learn.setButtonText(e.learning[p] ? String("Gerakkan expression...") : locked[p] ? "Expression CC " + cc + " TERKUNCI (Shift+klik: ubah)" : "MIDI LEARN Expression (CC " + cc + ")");
