@@ -57,14 +57,15 @@ public:
     }
     // Style Creator: tiap track memakai channel 10 ke atas (track 16 = metronome)
     std::atomic<int> creatorTrack { -1 };
-    struct Fx { tsf* t = nullptr; Reverb rv; std::vector<float> d[2]; int p = 0; bool rev = false, dly = false; } fx[16];
+    struct Fx { tsf* t = nullptr; Reverb rv; std::vector<float> d[2]; int p = 0; bool rev = false, dly = false; float revAmt = 0.5f, dlyAmt = 0.5f; } fx[16];
     AudioPluginInstance* tvst[16] {}; MidiBuffer tmidi[16]; float tgain[16] {};
     void setTrackVst(int t, AudioPluginInstance* v) {
         if (v) v->prepareToPlay(rate, block);
         const ScopedLock l(lock); tvst[t] = v; tmidi[t].clear();
     }
-    void setFx(int t, bool rev, bool dly) {
-        const ScopedLock l(lock); auto& f = fx[t];
+    void setFx(int t, bool rev, bool dly, float ra, float da) {
+        const ScopedLock l(lock); auto& f = fx[t]; f.revAmt = ra; f.dlyAmt = da;
+        Reverb::Parameters rp; rp.dryLevel = 0.5f; rp.wetLevel = 0.4f * ra; f.rv.setParameters(rp);
         if ((rev || dly) && !f.t && font) { f.t = tsf_copy(font); if (f.t) tsf_set_max_voices(f.t, 256); if (f.t) tsf_set_output(f.t, TSF_STEREO_UNWEAVED, (int) rate, -6.0f); }
         if (rev && !f.rev) { f.rv.setSampleRate(rate); f.rv.reset(); }
         if (dly && !f.dly) { for (auto& d : f.d) d.assign((size_t) (rate * 0.375), 0.0f); f.p = 0; }
@@ -74,7 +75,7 @@ public:
         if (f.dly && !f.d[0].empty())
             for (int i = 0; i < n; ++i) {
                 float* c[] = { a + i, b + i };
-                for (int k = 0; k < 2; ++k) { const float x = f.d[k][f.p]; f.d[k][f.p] = *c[k] + x * 0.4f; *c[k] += x * 0.5f; }
+                for (int k = 0; k < 2; ++k) { const float x = f.d[k][f.p]; f.d[k][f.p] = *c[k] + x * 0.4f; *c[k] += x * 0.8f * f.dlyAmt; }
                 f.p = (f.p + 1) % (int) f.d[0].size();
             }
         if (f.rev) f.rv.processStereo(a, b, n);
@@ -87,8 +88,10 @@ public:
         else tsf_channel_set_presetnumber(font, 10 + t, 0, drums ? 1 : 0);
         tsf_channel_set_volume(font, 10 + t, db <= -26.0f ? 0.0f : Decibels::decibelsToGain(db));
     }
+    std::bitset<128> tsounding[17]; int keyTrack[128] {};
     void cNote(int t, int key, float vel) {
         const ScopedLock l(lock); if (!font) return;
+        tsounding[t].set((size_t) key, vel > 0);
         if (t < 16 && tvst[t]) { tmidi[t].addEvent(vel > 0 ? MidiMessage::noteOn(1, key, vel) : MidiMessage::noteOff(1, key), 0); return; }
         auto* f = t < 16 && fx[t].t ? fx[t].t : font;
         if (t == 16 && vel > 0) tsf_channel_set_presetnumber(f, 26, 0, 1);
@@ -96,7 +99,12 @@ public:
     }
     void cOff(int t) {
         const ScopedLock l(lock);
-        if (t < 16 && tvst[t]) tmidi[t].addEvent(MidiMessage::allNotesOff(1), 0);
+        if (t < 16 && tvst[t]) {   // SWAM mengabaikan All Notes Off, jadi kirim Note Off satu per satu
+            for (int k = 0; k < 128; ++k) if (tsounding[t][(size_t) k]) tmidi[t].addEvent(MidiMessage::noteOff(1, k), 0);
+            tmidi[t].addEvent(MidiMessage::controllerEvent(1, 64, 0), 0);
+            tmidi[t].addEvent(MidiMessage::allNotesOff(1), 0);
+        }
+        tsounding[t].reset();
         auto* f = t < 16 && fx[t].t ? fx[t].t : font;
         if (f) tsf_channel_note_off_all(f, 10 + t);
     }
@@ -194,7 +202,7 @@ public:
                 tsf_render_float(styleFont, tmp.data(), len, 0);
                 for (int c = 0; c < 2; ++c) for (auto& f : eqFilter[c]) f.processSamples(tmp.data() + c * len, len);
                 for (int c = 0; c < jmin(2, chans); ++c) FloatVectorOperations::add(out[c] + done, tmp.data() + c * len, len);
-                for (auto& f : fx) if (f.t) {
+                for (int t = 0; t < 16; ++t) if (auto& f = fx[t]; f.t && !tvst[t]) {
                     tsf_render_float(f.t, tmp.data(), len, 0);
                     fxRun(f, tmp.data(), tmp.data() + len, len);
                     for (int c = 0; c < jmin(2, chans); ++c) FloatVectorOperations::add(out[c] + done, tmp.data() + c * len, len);
@@ -268,7 +276,9 @@ private:
     void handle(const MidiMessage& m) {
         if (control(m)) return;
         if (creatorTrack >= 0 && m.isNoteOnOrOff()) {   // lembar 2: RH 1 dll. tidak berbunyi
-            cNote(creatorTrack, m.getNoteNumber(), m.isNoteOn() ? m.getFloatVelocity() : 0.0f); return; }
+            const int n = m.getNoteNumber();   // Note Off selalu ke track tempat Note On dibunyikan
+            if (m.isNoteOn()) keyTrack[n] = creatorTrack;
+            cNote(keyTrack[n], n, m.isNoteOn() ? m.getFloatVelocity() : 0.0f); return; }
         if (m.isNoteOn()) restoreLevel();
         const int k = m.getNoteNumber();
         if (m.isNoteOn()) {
@@ -453,8 +463,9 @@ struct PluginWindow : DocumentWindow {
         std::unique_ptr<AudioProcessorEditor> ed; TextButton &b, &l; Wiring wiring;
         Body(AudioProcessorEditor* a, TextButton& s, TextButton& t, std::atomic<int>* w, String n, bool swam) : ed(a), b(s), l(t), wiring(w, n) {
             addAndMakeVisible(*ed); addAndMakeVisible(b); addChildComponent(l); l.setVisible(swam); addAndMakeVisible(wiring); fit(); }
-        void fit() { setSize(jmax(440, ed->getWidth()), ed->getHeight() + 186); b.setBounds(0, 0, 110, 34); l.setBounds(114, 0, getWidth() - 114, 34);
-            ed->setTopLeftPosition(0, 36); wiring.setBounds(0, getHeight() - 150, getWidth(), 150); }
+        void fit() { const bool bare = !b.isVisible(); wiring.setVisible(!bare);   // bare = jendela VST track
+            setSize(jmax(440, ed->getWidth()), ed->getHeight() + (bare ? 0 : 186)); b.setBounds(0, 0, 110, 34); l.setBounds(114, 0, getWidth() - 114, 34);
+            ed->setTopLeftPosition(0, bare ? 0 : 36); wiring.setBounds(0, getHeight() - 150, getWidth(), 150); }
         void childBoundsChanged(Component* c) override { if (c == ed.get()) fit(); }
     };
     PluginWindow(AudioPluginInstance& p, std::atomic<int>* wire) : DocumentWindow(p.getName(), Colours::darkgrey, closeButton) {
@@ -545,13 +556,17 @@ struct PopPanel : Component {
 struct CNote { int track, key; double start, len; bool sel; };
 struct CSection { double bars = 1.0; int midiPlus = 0, dest = 0; std::vector<CNote> notes; };  // dest: 0 none, 1 previous, 2+n section n
 struct CStrip : Component {
-    Label name; ComboBox inst, cta; TextButton efx { "ADD EFX" }, solo { "S" }, mute { "M" }; Slider vol { Slider::LinearHorizontal, Slider::NoTextBox }; Label db;
-    void paint(Graphics& g) override { g.fillAll(Colour(0xff111111)); }
+    Label name; ComboBox inst, cta; TextButton efx { "ADD EFX" }, solo { "S" }, mute { "M" }; Slider vol { Slider::LinearHorizontal, Slider::NoTextBox }; Label db; Slider revK { Slider::RotaryHorizontalVerticalDrag, Slider::NoTextBox }, dlyK { Slider::RotaryHorizontalVerticalDrag, Slider::NoTextBox };
+    void paint(Graphics& g) override {
+        g.fillAll(Colour(0xff111111)); g.setColour(Colours::white); g.setFont(FontOptions(12.0f));
+        g.drawText("REV " + String((int) revK.getValue()), 4, 114, 60, 34, Justification::left);
+        g.drawText("DLY " + String((int) dlyK.getValue()), 108, 114, 60, 34, Justification::left);
+    }
     void resized() override {
         const int w = getWidth() - 4;
         name.setBounds(2, 2, w, 20); inst.setBounds(2, 24, w, 20); cta.setBounds(2, 46, w, 20);
         solo.setBounds(2, 68, 24, 20); mute.setBounds(28, 68, 24, 20); db.setBounds(54, 68, w - 52, 20);
-        efx.setBounds(2, 90, w, 20);
+        efx.setBounds(2, 90, w, 20); revK.setBounds(62, 113, 36, 36); dlyK.setBounds(166, 113, 36, 36);
     }
 };
 struct StyleCreator : Component, private Timer, private MidiKeyboardState::Listener {
@@ -612,23 +627,23 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     bool rev[maxTracks] {}, dly[maxTracks] {};
     std::unique_ptr<PluginWindow> win[maxTracks]; std::atomic<int> winWire[2] { {0}, {1} }; int tried[maxTracks] {};
     void dropVst(int i) { win[i].reset(); e.cOff(i); e.setTrackVst(i, nullptr); tp[i].reset(); tried[i] = 0; }
-    String vstState[maxTracks]; bool wasOpen[maxTracks] {}; int ticks = 0;
+    String vstState[maxTracks]; bool wasOpen[maxTracks] {};
     void grab(int i) {
         if (!tp[i]) return;
         MemoryBlock m; tp[i]->getStateInformation(m); vstState[i] = m.toBase64Encoding();
     }
     void grabAll() { for (int i = 0; i < maxTracks; ++i) grab(i); }
-    void watchVst() {   // ambil pengaturan tiap 5 detik selama jendela VST terbuka, dan saat ditutup
-        ++ticks;
+    void watchVst() {   // ambil pengaturan saat jendela VST ditutup
         for (int i = 0; i < maxTracks; ++i) {
             const bool open = win[i] && win[i]->isVisible();
-            if ((open && ticks % 5 == 0) || (!open && wasOpen[i])) grab(i);
+            if (!open && wasOpen[i]) grab(i);
             wasOpen[i] = open;
         }
     }
     void showVst(int i) {
         if (!tp[i]) return;
-        if (!win[i]) { win[i] = std::make_unique<PluginWindow>(*tp[i], winWire); win[i]->save.setVisible(false); win[i]->setAlwaysOnTop(true); }
+        if (!win[i]) { win[i] = std::make_unique<PluginWindow>(*tp[i], winWire); win[i]->save.setVisible(false);
+            if (auto* b = dynamic_cast<PluginWindow::Body*>(win[i]->getContentComponent())) b->fit(); }
         win[i]->setVisible(true); win[i]->toFront(true);
     }
     std::vector<CNote> pads[4]; TextButton back { "KEMBALI" };
@@ -726,7 +741,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     }
     void addStrip(int i) {
         auto* s = strips.add(new CStrip()); mixer.addAndMakeVisible(s);
-        for (auto* c : std::initializer_list<Component*> { &s->name, &s->inst, &s->cta, &s->efx, &s->db, &s->solo, &s->mute }) s->addAndMakeVisible(c);
+        for (auto* c : std::initializer_list<Component*> { &s->name, &s->inst, &s->cta, &s->efx, &s->revK, &s->dlyK, &s->db, &s->solo, &s->mute }) s->addAndMakeVisible(c);
         s->name.setText("Track " + String(i + 1), dontSendNotification); s->name.setEditable(false, true); s->name.setJustificationType(Justification::centred);
         s->name.addMouseListener(this, false);
         const auto p = e.presets();
@@ -735,6 +750,8 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         s->inst.setTextWhenNothingSelected("Instrument"); s->inst.onChange = [this, i] { dropVst(i); vstState[i].clear(); setup(i); pick(i); };
         s->cta.addItem("Bypass", 1); s->cta.addItem("Inherit Chord", 2); s->cta.setSelectedId(i == 0 || i == 7 ? 1 : 2);
         s->efx.onClick = [this, i] { efxMenu(i); };
+        for (auto* k : { &s->revK, &s->dlyK }) { k->setRange(0, 100, 1); k->onValueChange = [this, s, i] {
+            rev[i] = s->revK.getValue() > 0; dly[i] = s->dlyK.getValue() > 0; s->repaint(); applyFx(i); }; }
         s->vol.setRange(-26, 12, 1); s->vol.setValue(0); s->db.setEditable(true); s->db.setJustificationType(Justification::centred); s->db.setText("0 dB", dontSendNotification);
         s->db.setColour(Label::backgroundColourId, Colour(0xff2d313c)); s->db.setColour(Label::textColourId, Colours::white); s->db.setColour(Label::textWhenEditingColourId, Colours::white);
         s->db.onTextChange = [s] { s->vol.setValue(s->db.getText().getDoubleValue()); s->db.setText(String(roundToInt(s->vol.getValue())) + " dB", dontSendNotification); };
@@ -742,24 +759,26 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         s->solo.setClickingTogglesState(true); s->mute.setClickingTogglesState(true);
     }
     void layoutMixer() {
-        for (int i = 0; i < strips.size(); ++i) strips[i]->setBounds(0, i * 116, 210, 112);
-        plus.setBounds(83, tracks * 116 + 4, 44, 36); plus.setEnabled(tracks < maxTracks); mixer.setSize(210, tracks * 116 + 44); pick(track);
+        for (int i = 0; i < strips.size(); ++i) strips[i]->setBounds(0, i * 154, 210, 150);
+        plus.setBounds(83, tracks * 154 + 4, 44, 36); plus.setEnabled(tracks < maxTracks); mixer.setSize(210, tracks * 154 + 44); pick(track);
     }
     void mouseDown(const MouseEvent& ev) override { for (int i = 0; i < strips.size(); ++i) if (ev.eventComponent == &strips[i]->name) pick(i); }
     void pick(int i) {
+        if (i != track && !playing) e.cOff(track);
         track = i; if (isShowing()) e.creatorTrack = i;
         for (int k = 0; k < strips.size(); ++k) strips[k]->name.setColour(Label::backgroundColourId, Colour(k == i ? 0xff1e88ff : 0xff333333));
         grid.repaint();
     }
     void efxMenu(int i) {
         PopupMenu m;
-        m.addItem("Reverb", true, rev[i], [this, i] { rev[i] = !rev[i]; applyFx(i); });
-        m.addItem("Delay", true, dly[i], [this, i] { dly[i] = !dly[i]; applyFx(i); });
+        m.addItem("Reverb", true, rev[i], [this, i] { strips[i]->revK.setValue(rev[i] ? 0 : 40); });
+        m.addItem("Delay", true, dly[i], [this, i] { strips[i]->dlyK.setValue(dly[i] ? 0 : 40); });
         m.addItem("Tampilkan VST", tp[i] != nullptr, false, [this, i] { showVst(i); });
         m.showMenuAsync(PopupMenu::Options().withTargetComponent(strips[i]->efx));
     }
     void applyFx(int i) {
-        e.cOff(i); e.setFx(i, rev[i], dly[i]); setup(i);
+        if (!e.fx[i].t) e.cOff(i);
+        e.setFx(i, rev[i], dly[i], (float) strips[i]->revK.getValue() / 100.0f, (float) strips[i]->dlyK.getValue() / 100.0f); setup(i);
         strips[i]->efx.setButtonText(rev[i] && dly[i] ? "REVERB + DELAY" : rev[i] ? "REVERB" : dly[i] ? "DELAY" : "ADD EFX");
     }
     void loadTrackVst(int i) {
@@ -870,7 +889,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         x.setAttribute("picture", pictureFile.getFullPathName()); x.setAttribute("tracks", tracks);
         for (auto* s : strips) { auto* t = x.createNewChildElement("TRACK"); t->setAttribute("name", s->name.getText()); t->setAttribute("inst", s->inst.getSelectedId()); t->setAttribute("cta", s->cta.getSelectedId()); t->setAttribute("vol", s->vol.getValue());
             const int i = strips.indexOf(s), k = s->inst.getSelectedId() - 1000;
-            t->setAttribute("rev", rev[i]); t->setAttribute("dly", dly[i]);
+            t->setAttribute("revAmt", s->revK.getValue()); t->setAttribute("dlyAmt", s->dlyK.getValue()); t->setAttribute("rev", rev[i]); t->setAttribute("dly", dly[i]);
             if (isPositiveAndBelow(k, vstPaths.size())) { t->setAttribute("vst", vstPaths[k]); t->setAttribute("state", vstState[i]); } }
         for (int p = 0; p < 4; ++p) for (auto& n : pads[p]) { auto* k = x.createNewChildElement("PAD"); k->setAttribute("p", p); k->setAttribute("t", n.track); k->setAttribute("k", n.key); k->setAttribute("s", n.start); k->setAttribute("l", n.len); }
         for (int i = 0; i < numSec; ++i) {
@@ -909,7 +928,9 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
                     const int k = vstPaths.indexOf(el->getStringAttribute("vst"));
                     if (k >= 0) s->inst.setSelectedId(1000 + k, dontSendNotification);
                     dropVst(t); vstState[t] = el->getStringAttribute("state");
-                    rev[t] = el->getBoolAttribute("rev"); dly[t] = el->getBoolAttribute("dly"); applyFx(t++);
+                    rev[t] = el->getBoolAttribute("rev"); dly[t] = el->getBoolAttribute("dly");
+                    s->revK.setValue(rev[t] ? el->getDoubleAttribute("revAmt", 50) : 0.0, dontSendNotification);
+                    s->dlyK.setValue(dly[t] ? el->getDoubleAttribute("dlyAmt", 50) : 0.0, dontSendNotification); s->repaint(); applyFx(t++);
                 } else if (el->hasTagName("PAD")) {
                     const int p = el->getIntAttribute("p");
                     if (isPositiveAndBelow(p, 4))
