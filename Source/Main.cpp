@@ -68,9 +68,10 @@ public:
         }
     } head;
     struct Fx { bool own = false; Reverb rv; std::vector<float> d[2]; int p = 0; bool rev = false, dly = false; float revAmt = 0.5f, dlyAmt = 0.5f; } fx[16];
+    double sampleRate() const { return rate; }
     AudioPluginInstance* tvst[16] {}; MidiBuffer tmidi[16]; float tgain[16] {};
     void setTrackVst(int t, AudioPluginInstance* v) {
-        if (v) v->prepareToPlay(rate, block);
+        if (v && (v->getSampleRate() != rate || v->getBlockSize() < block)) v->prepareToPlay(rate, block);
         const ScopedLock l(lock); tvst[t] = v; tmidi[t].clear();
     }
     void setFx(int t, bool rev, bool dly, float ra, float da) {
@@ -887,9 +888,13 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     bool rev[maxTracks] {}, dly[maxTracks] {};
     std::unique_ptr<PluginWindow> win[maxTracks]; std::atomic<int> winWire[2] { {0}, {1} }; int tried[maxTracks] {}; bool showNew[maxTracks] {};
     std::multimap<String, std::unique_ptr<AudioPluginInstance>> spare; std::map<String, PluginDescription> descs; String tpPath[maxTracks];
+    static constexpr int poolMax = 48;
+    bool dirty[maxTracks] {}; String tpState[maxTracks];
+    static String poolKey(const String& path, const String& state) { return path + "|" + String::toHexString(state.hashCode64()); }
     void dropVst(int i) {
-        win[i].reset(); e.cOff(i); e.setTrackVst(i, nullptr);
-        if (tp[i] && spare.size() < 16) spare.emplace(tpPath[i], std::move(tp[i]));   // disimpan untuk style berikutnya
+        if (dirty[i]) grab(i);
+        dirty[i] = false; win[i].reset(); e.cOff(i); e.setTrackVst(i, nullptr);
+        if (tp[i] && (int) spare.size() < poolMax) spare.emplace(poolKey(tpPath[i], vstState[i]), std::move(tp[i]));   // tetap di memori
         tp[i].reset(); tried[i] = 0;
     }
     String vstState[maxTracks]; bool wasOpen[maxTracks] {};
@@ -907,6 +912,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     }
     void showVst(int i) {
         if (!tp[i]) return;
+        dirty[i] = true;   // setelan mungkin diubah
         if (!win[i]) { win[i] = std::make_unique<PluginWindow>(*tp[i], winWire); win[i]->save.setVisible(false);
             if (auto* b = dynamic_cast<PluginWindow::Body*>(win[i]->getContentComponent())) b->fit(); }
         win[i]->setVisible(true); stayAbove(*win[i], *this); win[i]->toFront(true);
@@ -1100,7 +1106,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         live.f = [this] { liveTick(); };
     }
     ~StyleCreator() override {
-        live.stopTimer(); padTick.stopTimer(); padStop(); midiPoll.stopTimer(); autosave.stopTimer(); grabAll(); autoSave(); kb.removeListener(this); for (auto& w : win) w.reset();
+        live.stopTimer(); warm.stopTimer(); padTick.stopTimer(); padStop(); midiPoll.stopTimer(); autosave.stopTimer(); grabAll(); autoSave(); kb.removeListener(this); for (auto& w : win) w.reset();
         for (int i = 0; i < maxTracks; ++i) e.setTrackVst(i, nullptr);
     }
     void paint(Graphics& g) override { g.fillAll(Colour(0xff333849)); g.setColour(Colours::white); g.drawText("ZOOM", 1486, 62, 60, 30, Justification::left); g.drawText("BAR", 172, 58, 44, 38, Justification::centredRight);
@@ -1276,26 +1282,66 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         e.setFx(i, rev[i], dly[i], (float) strips[i]->revK.getValue() / 100.0f, (float) strips[i]->dlyK.getValue() / 100.0f); setup(i);
         strips[i]->efx.setButtonText(rev[i] && dly[i] ? "REVERB + DELAY" : rev[i] ? "REVERB" : dly[i] ? "DELAY" : "ADD EFX");
     }
+    std::unique_ptr<AudioPluginInstance> createVst(const String& path, const String& state, String& error) {
+        if (descs.count(path) == 0) {
+            OwnedArray<PluginDescription> found; vst3.findAllTypesForFile(found, path);
+            for (auto* d : found) if (d->isInstrument) { descs[path] = *d; break; }
+        }
+        if (descs.count(path) == 0) return nullptr;
+        AudioPluginFormatManager fm; fm.addFormat(new VST3PluginFormat());
+        auto v = fm.createPluginInstance(descs[path], e.sampleRate(), e.block, error);
+        if (v) {
+            MemoryBlock m; if (state.isNotEmpty() && m.fromBase64Encoding(state)) v->setStateInformation(m.getData(), (int) m.getSize());
+            v->setPlayHead(&e.head); v->prepareToPlay(e.sampleRate(), e.block);
+        }
+        return v;
+    }
     void loadTrackVst(int i) {
         const int k = strips[i]->inst.getSelectedId() - 1000;
-        dropVst(i); tried[i] = k + 1000;
-        if (!isPositiveAndBelow(k, vstPaths.size())) return;
+        if (!isPositiveAndBelow(k, vstPaths.size())) { dropVst(i); tried[i] = k + 1000; return; }
         const String path = vstPaths[k]; String error = "bukan VST3 instrumen";
-        const auto old = spare.find(path);
-        if (old != spare.end() && vstState[i].isNotEmpty()) { tp[i] = std::move(old->second); spare.erase(old); tp[i]->reset(); }
-        else {
-            if (descs.count(path) == 0) {
-                OwnedArray<PluginDescription> found; vst3.findAllTypesForFile(found, path);
-                for (auto* d : found) if (d->isInstrument) { descs[path] = *d; break; }
-            }
-            AudioPluginFormatManager fm; fm.addFormat(new VST3PluginFormat());
-            if (descs.count(path) != 0) tp[i] = fm.createPluginInstance(descs[path], 44100, e.block, error);
-        }
+        if (tp[i] && tpPath[i] == path && tpState[i] == vstState[i] && !showNew[i]) { tried[i] = k + 1000; return; }   // sudah terpasang
+        dropVst(i); tried[i] = k + 1000;
+        const auto ready = spare.find(poolKey(path, vstState[i]));
+        if (ready != spare.end()) { tp[i] = std::move(ready->second); spare.erase(ready); tp[i]->reset(); }   // tanpa load ulang
+        else tp[i] = createVst(path, vstState[i], error);
         tpPath[i] = path;
         if (tp[i]) {
-            MemoryBlock m; if (vstState[i].isNotEmpty() && m.fromBase64Encoding(vstState[i])) tp[i]->setStateInformation(m.getData(), (int) m.getSize());
-            tp[i]->setPlayHead(&e.head); e.setTrackVst(i, tp[i].get()); grab(i); if (showNew[i] && isShowing()) showVst(i); showNew[i] = false; }
+            e.setTrackVst(i, tp[i].get()); if (vstState[i].isEmpty()) grab(i); tpState[i] = vstState[i];
+            if (showNew[i] && isShowing()) showVst(i); showNew[i] = false; }
         else AlertWindow::showMessageBoxAsync(MessageBoxIconType::WarningIcon, "VST", "Gagal memuat: " + error);
+    }
+    // ---- siapkan VST semua style saat aplikasi dibuka ----
+    struct Wanted { String path, state; int count; };
+    std::vector<Wanted> queue; size_t queuePos = 0; Ticker warm; std::function<void(const String&)> report;
+    void preloadStyles(const File& folder) {
+        std::map<String, Wanted> need;
+        for (auto& f : folder.findChildFiles(File::findFiles, true, "*.vstyle")) {
+            const auto x = parseXML(f); if (!x) continue;
+            std::map<String, int> here;   // satu style bisa memakai VST yang sama di beberapa track
+            for (auto* t : x->getChildWithTagNameIterator("TRACK")) {
+                const String path = t->getStringAttribute("vst"), state = t->getStringAttribute("state");
+                if (path.isEmpty() || state.isEmpty() || !vstPaths.contains(path)) continue;
+                const String key = poolKey(path, state); const int n = ++here[key];
+                auto& w = need[key]; if (w.path.isEmpty()) w = { path, state, 0 };
+                w.count = jmax(w.count, n);
+            }
+        }
+        queue.clear(); queuePos = 0;
+        for (auto& it : need) for (int n = 0; n < it.second.count; ++n) queue.push_back({ it.second.path, it.second.state, n + 1 });
+        if (queue.size() > (size_t) poolMax) queue.resize((size_t) poolMax);
+        warm.f = [this] { warmNext(); };
+        if (!queue.empty()) warm.startTimer(150);
+    }
+    void warmNext() {   // satu VST tiap giliran supaya layar tetap diperbarui
+        if (queuePos >= queue.size()) { warm.stopTimer(); if (report) report("Semua VST style siap"); return; }
+        const auto w = queue[queuePos++];
+        const String key = poolKey(w.path, w.state);
+        int have = (int) spare.count(key);
+        for (int i = 0; i < maxTracks; ++i) if (tp[i] && poolKey(tpPath[i], vstState[i]) == key) ++have;
+        if (report) report("Menyiapkan VST style " + String((int) queuePos) + "/" + String((int) queue.size()) + ": " + File(w.path).getFileNameWithoutExtension());
+        if (have >= w.count || (int) spare.size() >= poolMax) return;
+        String error; if (auto v = createVst(w.path, w.state, error)) spare.emplace(key, std::move(v));
     }
     void setup(int i) {
         const int id = strips[i]->inst.getSelectedId();
@@ -1547,7 +1593,8 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     void loadStyle(const File& file) {
             const auto x = parseXML(file);
             if (!x || !x->hasTagName("STYLE")) return;
-            stopPlay(); grabAll(); autoSave(); for (auto& v : vstState) v.clear(); padStop(); for (int p = 0; p < numPads; ++p) secs[numSec + p] = {}; std::fill(padTrack, padTrack + numPads, -1); std::fill(showNew, showNew + maxTracks, false); title.setText(file.getFileNameWithoutExtension(), dontSendNotification);
+            stopPlay(); for (int i = 0; i < maxTracks; ++i) if (dirty[i]) grab(i);
+            autoSave(); for (int i = 0; i < maxTracks; ++i) dropVst(i); for (auto& v : vstState) v.clear(); padStop(); for (int p = 0; p < numPads; ++p) secs[numSec + p] = {}; std::fill(padTrack, padTrack + numPads, -1); std::fill(showNew, showNew + maxTracks, false); title.setText(file.getFileNameWithoutExtension(), dontSendNotification);
             tempo.setValue(x->getDoubleAttribute("tempo", 110)); meter.setSelectedId(x->getIntAttribute("meter", 3)); root.setSelectedId(x->getIntAttribute("root", 1));
             setPicture(File::isAbsolutePath(x->getStringAttribute("picture")) ? File(x->getStringAttribute("picture")) : File());
             while (tracks < jmin((int) maxTracks, x->getIntAttribute("tracks", 8))) { addStrip(tracks); ++tracks; }
@@ -1763,6 +1810,8 @@ struct Canvas : Component, private Timer {
         StringArray fonts; fonts.addLines(file("PCArrangerSF2.txt").loadFileAsString());
         for (auto& path : fonts) if (File::isAbsolutePath(path) && File(path).existsAsFile()) loadFont(File(path));
         preload();
+        ensureMaker(); maker->report = [this](const String& m) { message = m; };
+        maker->preloadStyles(home().getChildFile("Style"));
     }
 
     void mouseDown(const MouseEvent& ev) override {
