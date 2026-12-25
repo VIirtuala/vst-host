@@ -548,10 +548,10 @@ struct CStrip : Component {
     Label name; ComboBox inst, cta; TextButton efx { "ADD EFX" }, solo { "S" }, mute { "M" }; Slider vol { Slider::LinearHorizontal, Slider::NoTextBox };
     void paint(Graphics& g) override { g.fillAll(Colour(0xff111111)); }
     void resized() override {
-        name.setBounds(2, 2, 132, 24); inst.setBounds(138, 2, getWidth() - 140, 24);
-        cta.setBounds(2, 30, 132, 24); efx.setBounds(138, 30, 140, 24);
-        solo.setBounds(284, 30, 30, 24); mute.setBounds(318, 30, 30, 24);
-        vol.setBounds(2, 58, getWidth() - 4, 22);
+        const int w = getWidth() - 4;
+        name.setBounds(2, 2, w, 20); inst.setBounds(2, 24, w, 20); cta.setBounds(2, 46, w, 20);
+        solo.setBounds(2, 68, 24, 20); mute.setBounds(28, 68, 24, 20); vol.setBounds(54, 68, w - 52, 20);
+        efx.setBounds(2, 90, w, 20);
     }
 };
 struct StyleCreator : Component, private Timer, private MidiKeyboardState::Listener {
@@ -650,23 +650,23 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
             secB[i].setTriggeredOnMouseDown(true);
             secB[i].onClick = [this, i] { const bool menu = ModifierKeys::currentModifiers.isPopupMenu(); select(i); if (menu) sectionMenu(i); };
         }
-        view.setViewedComponent(&grid, false); view.setBounds(456, 144, 1434, 478);
-        addAndMakeVisible(gridScroll); gridScroll.setBounds(456, 624, 1434, 20); gridScroll.setRange(0.0, 1.0);
+        view.setViewedComponent(&grid, false); view.setScrollBarsShown(true, false, false, true); view.setBounds(246, 144, 1644, 478);
+        addAndMakeVisible(gridScroll); gridScroll.setBounds(246, 624, 1644, 22); gridScroll.setRange(0.0, 1.0);
         gridScroll.onValueChange = [this] { view.setViewPosition((int) (gridScroll.getValue() * jmax(0, grid.getWidth() - view.getMaximumVisibleWidth())), view.getViewPositionY()); };
         for (int i = 0; i < 4; ++i) {
-            addAndMakeVisible(padB[i]); padB[i].setBounds(456 + i * 360, 656, 354, 56); padB[i].setTriggeredOnMouseDown(true);
+            addAndMakeVisible(padB[i]); padB[i].setBounds(346 + i * 386, 658, 370, 56); padB[i].setTriggeredOnMouseDown(true);
             padB[i].onClick = [this, i] { if (ModifierKeys::currentModifiers.isPopupMenu()) padMenu(i); else playPad(i); };
         }
         padLabels();
-        mixView.setViewedComponent(&mixer, false); mixView.setScrollBarsShown(true, false); mixView.setBounds(10, 144, 440, 576);
+        mixView.setViewedComponent(&mixer, false); mixView.setScrollBarsShown(true, false); mixView.setBounds(10, 144, 228, 576);
         mixer.addAndMakeVisible(plus); plus.onClick = [this] { if (tracks < maxTracks) { addStrip(tracks); ++tracks; layoutMixer(); } };
         const char* names[] = { "Rhythm", "Bass", "Chord 1", "Chord 2", "Pad", "Phrase 1", "Phrase 2", "Drums" };
         for (int i = 0; i < tracks; ++i) { addStrip(i); strips[i]->name.setText(names[i], dontSendNotification); }
         layoutMixer();
-        piano.setAvailableRange(0, 127); piano.setKeyWidth(52.0f); piano.setScrollButtonsVisible(false); piano.setBounds(10, 726, 1880, 116);
+        piano.setAvailableRange(0, 127); piano.setKeyWidth(52.0f); piano.setScrollButtonWidth(16); piano.setBounds(10, 726, 1880, 116);
         piano.setWantsKeyboardFocus(false);
         keyScroll.setRange(0, 96, 1); keyScroll.setValue(36); keyScroll.setBounds(10, 846, 1880, 20);
-        keyScroll.onValueChange = [this] { const int k = (int) keyScroll.getValue(); piano.setLowestVisibleKey(k); view.setViewPosition(view.getViewPositionX(), jmax(0, (127 - k) * rowH - view.getMaximumVisibleHeight())); }; piano.setLowestVisibleKey(36);
+        keyScroll.onValueChange = [this] { const int k = (int) keyScroll.getValue(); piano.setLowestVisibleKey(k); }; piano.setLowestVisibleKey(36);
         kb.addListener(this);
         setDraw(true); select(0);
         view.setViewPosition(0, (127 - 72) * rowH);
@@ -677,7 +677,11 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         autosave.stopTimer(); autoSave(); kb.removeListener(this);
         for (int i = 0; i < maxTracks; ++i) e.setTrackVst(i, nullptr);
     }
-    void paint(Graphics& g) override { g.fillAll(Colour(0xff333849)); g.setColour(Colours::white); g.drawText("ZOOM", 1486, 62, 60, 30, Justification::left); }
+    void paint(Graphics& g) override { g.fillAll(Colour(0xff333849)); g.setColour(Colours::white); g.drawText("ZOOM", 1486, 62, 60, 30, Justification::left);
+        g.setColour(Colour(0xff222222)); g.fillRoundedRectangle(246.0f, 650.0f, 1644.0f, 72.0f, 6.0f);
+        g.setColour(Colours::white); g.setFont(FontOptions(18.0f)); g.drawText("PANEL PAD", 252, 650, 92, 72, Justification::centred);
+        g.setColour(Colour(0xff111111)); g.fillRect(246, 650, 1644, 72);
+        g.setColour(Colours::white); g.drawRect(246, 650, 1644, 72, 1); g.drawText("PAD", 260, 650, 70, 72, Justification::centredLeft); }
     void visibilityChanged() override {
         if (isVisible()) { for (int i = 0; i < tracks; ++i) setup(i); e.creatorTrack = track; }
         else { stopPlay(); autoSave(); e.creatorTrack = -1; }
@@ -697,8 +701,8 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         s->solo.setClickingTogglesState(true); s->mute.setClickingTogglesState(true);
     }
     void layoutMixer() {
-        for (int i = 0; i < strips.size(); ++i) strips[i]->setBounds(0, i * 88, 420, 84);
-        plus.setBounds(188, tracks * 88 + 4, 44, 36); plus.setEnabled(tracks < maxTracks); mixer.setSize(420, tracks * 88 + 44); pick(track);
+        for (int i = 0; i < strips.size(); ++i) strips[i]->setBounds(0, i * 116, 210, 112);
+        plus.setBounds(83, tracks * 116 + 4, 44, 36); plus.setEnabled(tracks < maxTracks); mixer.setSize(210, tracks * 116 + 44); pick(track);
     }
     void mouseDown(const MouseEvent& ev) override { for (int i = 0; i < strips.size(); ++i) if (ev.eventComponent == &strips[i]->name) pick(i); }
     void pick(int i) {
@@ -764,7 +768,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         cur = i; for (int k = 0; k < numSec; ++k) secB[k].setToggleState(k == i, dontSendNotification);
         fit();
     }
-    void fit() { grid.setSize(jmax(1420, (int) (length() * ppb) + 20), 128 * rowH); grid.repaint(); }
+    void fit() { grid.setSize((int) (length() * ppb) + 1620, 128 * rowH); grid.repaint(); }
     void sectionMenu(int i) {
         PopupMenu bar, mp, to, dest, m;
         auto setBars = [this, i](double v) { secs[i].bars = jmax(0.5, v); fit(); };
@@ -901,8 +905,8 @@ struct Canvas : Component, private Timer {
         loadMap(false); loadMap(true);
         page = false;
         btn("FILE", { 8, 2, 90, 34 }, [this] { fileMenu(); });
-        btn("MIDI LEARN", { 1728, 2, 100, 34 }, [this] { openLearn(true); });
-        btn("STYLE CREATOR", { 1594, 2, 130, 34 }, [this] { show(true); });
+        btn("MIDI LEARN", { 1648, 2, 100, 34 }, [this] { openLearn(true); });
+        btn("STYLE CREATOR", { 1756, 2, 136, 34 }, [this] { show(true); });
         initFolders();
         btn("STYLE", { 16, 50, 450, 30 }, [this] { currentDir().revealToUser(); });
         for (int i = 0; i < numFolders; ++i)
@@ -938,7 +942,7 @@ struct Canvas : Component, private Timer {
         btn("FADE OUT", { 124, 524, 104, 40 }, [this] { e.fadeOut(); });
         const int padKeys[] = { 49, 39, 54, 56 };   // crash, clap, tamborin, cowbell
         for (int i = 0; i < 4; ++i) btn("PAD " + String(i + 1), { 280 + i * 94, 524, 90, 40 }, [this, k = padKeys[i]] { e.pad(k); });
-        btn("PC LEARN", { 1620, 2, 100, 34 }, [this] { openLearn(false); });
+        btn("PC LEARN", { 1540, 2, 100, 34 }, [this] { openLearn(false); });
         eqBtn = btn("EQ", { 496, 50, 68, 28 }, [this] { togglePop(eqPanel); });
         eqPanel.title = "EQ STYLE"; eqPanel.marks = { "60", "150", "400", "1K", "3.5K", "10K" };
         addChildComponent(eqPanel); eqPanel.setBounds(496, 82, 412, 204);
