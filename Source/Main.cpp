@@ -886,7 +886,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     CSection secs[numSec]; std::vector<CNote> clip;
     int cur = 0, track = 0, tracks = 8, lastClick = -1, newVel = 100; std::map<int, int> recVel; double ppb = 100, pos = 0, lastMs = 0; bool drawMode = true, playing = false;
     Label title; Slider tempo { Slider::IncDecButtons, Slider::TextBoxLeft }, zoom { Slider::LinearHorizontal, Slider::NoTextBox }, keyScroll { Slider::LinearVertical, Slider::NoTextBox };
-    ComboBox meter, root, snap; Slider velBox { Slider::IncDecButtons, Slider::TextBoxLeft }; TextButton toFolder { "KE" };
+    ComboBox meter, root, snap, barBox; double shownLen = 0.0; Slider velBox { Slider::IncDecButtons, Slider::TextBoxLeft }; TextButton toFolder { "KE" };
     TextButton save { "SIMPAN" }, open { "BUKA" }, preview { "PREVIEW\nklik: add picture" }, plus { "+" };
     TextButton tool[6] { TextButton(String::fromUTF8("\xe2\x86\x96 SELECT")), TextButton(String::fromUTF8("\xe2\x9c\x8e DRAW")), TextButton("METRONOME"), TextButton("RECORD"), TextButton("PLAY"), TextButton("STOP") };
     TextButton undoB { String::fromUTF8("\xe2\x86\xb6 UNDO") };
@@ -898,9 +898,9 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         void paint(Graphics& g) override {
             g.fillAll(Colour(0xff111111)); g.setFont(FontOptions(13.0f));
             const double bar = o.barLen() * o.ppb; const int x0 = o.view.getViewPositionX();
-            for (int b = (int) (x0 / bar); b * bar - x0 < getWidth(); ++b) {
+            for (int b = (int) (x0 / bar); b * bar - x0 < getWidth() && b * o.barLen() < o.length(); ++b) {
                 const int x = (int) (b * bar) - x0;
-                g.setColour(b * o.barLen() < o.length() ? Colours::white : Colours::grey);
+                g.setColour(Colours::white);
                 g.fillRect(x, 0, 1, getHeight()); g.drawText(String(b + 1), x + 4, 0, 40, getHeight(), Justification::left);
             }
             g.setColour(Colours::red); g.fillRect((int) (o.pos * o.ppb) - x0 - 3, 0, 8, getHeight() / 2);
@@ -1014,6 +1014,9 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
             m.showMenuAsync(PopupMenu::Options().withTargetComponent(preview)); };
         for (int i = 0; i < 6; ++i) { addAndMakeVisible(tool[i]); tool[i].setBounds(480 + i * 112, 58, 108, 38); }
         addAndMakeVisible(undoB); undoB.setBounds(368, 58, 108, 38); undoB.setWantsKeyboardFocus(false); undoB.onClick = [this] { undo(); };
+        addAndMakeVisible(barBox); barBox.setBounds(220, 58, 130, 38); barBox.setEditableText(true); barBox.setWantsKeyboardFocus(false);
+        { int n = 0; for (int v : { 1, 2, 3, 4, 8, 16, 32, 64, 100, 999 }) barBox.addItem(String(v), ++n); }
+        barBox.onChange = [this] { setBars(cur, barBox.getText().replaceCharacter(',', '.').getDoubleValue()); };
         for (int d = 1; d <= 128; d *= 2) snap.addItem(d == 1 ? String("Grid 1") : "Grid 1/" + String(d), d);
         snap.setSelectedId(16); addAndMakeVisible(snap); snap.setBounds(1570, 58, 140, 38); snap.onChange = [this] { grid.repaint(); };
         zoom.setRange(40, 800, 1); zoom.setValue(ppb); zoom.setBounds(1220, 62, 260, 30); zoom.onValueChange = [this] { ppb = zoom.getValue(); fit(); };
@@ -1062,7 +1065,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         live.stopTimer(); midiPoll.stopTimer(); autosave.stopTimer(); grabAll(); autoSave(); kb.removeListener(this); for (auto& w : win) w.reset();
         for (int i = 0; i < maxTracks; ++i) e.setTrackVst(i, nullptr);
     }
-    void paint(Graphics& g) override { g.fillAll(Colour(0xff333849)); g.setColour(Colours::white); g.drawText("ZOOM", 1486, 62, 60, 30, Justification::left);
+    void paint(Graphics& g) override { g.fillAll(Colour(0xff333849)); g.setColour(Colours::white); g.drawText("ZOOM", 1486, 62, 60, 30, Justification::left); g.drawText("BAR", 172, 58, 44, 38, Justification::centredRight);
         g.setColour(Colour(0xff111111)); g.fillRoundedRectangle(838.0f, 671.0f, 300.0f, 30.0f, 5.0f);
         g.setColour(Colours::white); g.drawRoundedRectangle(838.0f, 671.0f, 300.0f, 30.0f, 5.0f, 1.0f); g.drawText("VELOCITY", 848, 671, 96, 30, Justification::centredLeft); }
     void visibilityChanged() override {
@@ -1220,13 +1223,31 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         cur = i; for (int k = 0; k < numSec; ++k) secB[k].setToggleState(k == i, dontSendNotification);
         fit();
     }
-    void fit() { grid.setSize((int) (length() * ppb) + 1620, 128 * rowH); grid.repaint(); ruler.repaint(); }
+    void fit() {
+        if (length() != shownLen) {   // section pendek dibuat memenuhi layar
+            shownLen = length();
+            ppb = jlimit(100.0, 800.0, view.getMaximumVisibleWidth() / shownLen);
+            zoom.setValue(ppb, dontSendNotification);
+        }
+        barBox.setText(barText(sec().bars), dontSendNotification);
+        grid.setSize(roundToInt(length() * ppb), 128 * rowH); grid.repaint(); ruler.repaint();
+    }
+    static String barText(double v) { return v == std::floor(v) ? String((int) v) : String(v); }
+    void setBars(int i, double v) {
+        if (v > 0) secs[i].bars = jlimit(0.5, 9999.0, v);
+        fit();
+    }
+    void copySection(int from, int to) {   // isi dan jumlah bar disalin; bisa dibatalkan dengan UNDO
+        commit(); silence(); grid.drawing = grid.hit = -1; grid.resizing = 0; grid.moving.clear();
+        secs[to].bars = secs[from].bars; secs[to].notes = secs[from].notes;
+        clearSel(); pos = 0; fit();
+    }
     void sectionMenu(int i) {
-        PopupMenu bar, mp, to, dest, m;
-        auto setBars = [this, i](double v) { secs[i].bars = jmax(0.5, v); fit(); };
+        PopupMenu bar, mp, to, dest, copy, m;
+        auto chooseBars = [this, i](double v) { setBars(i, v); };
         const double now = secs[i].bars;
-        bar.addItem("Tambah 0,5", [=] { setBars(now + 0.5); }); bar.addItem("Kurangi 0,5", now > 0.5, false, [=] { setBars(now - 0.5); });
-        for (double v : { 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 8.0, 16.0, 32.0, 64.0, 100.0 }) bar.addItem(String(v) + " bar", true, now == v, [=] { setBars(v); });
+        bar.addItem("Tambah 0,5", [=] { chooseBars(now + 0.5); }); bar.addItem("Kurangi 0,5", now > 0.5, false, [=] { chooseBars(now - 0.5); });
+        for (double v : { 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 8.0, 16.0, 32.0, 64.0, 100.0, 999.0 }) bar.addItem(String(v) + " bar", true, now == v, [=] { chooseBars(v); });
         for (int v = 0; v <= 4; ++v) mp.addItem(v == 0 ? String("Off") : String(v) + " bar", true, secs[i].midiPlus == v, [this, i, v] { secs[i].midiPlus = v; });
         auto go = [this, i](int d) { secs[i].dest = d; };
         for (int k = 0; k < numSec; ++k) if (k != i) to.addItem(secName(k), true, secs[i].dest == k + 2, [=] { go(k + 2); });
@@ -1234,6 +1255,8 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         dest.addItem("Previous Playing", true, secs[i].dest == 1, [=] { go(1); });
         dest.addSubMenu("To Section", to);
         m.addSubMenu("Bar (" + String(now) + ")", bar); m.addItem("Ketik jumlah bar...", [this, i] { askBars(i); }); m.addSubMenu("MIDI Plus", mp); m.addSubMenu("Tujuan", dest);
+        for (int k = 0; k < numSec; ++k) if (k != i) copy.addItem(secName(k) + " (" + barText(secs[k].bars) + " bar)", !secs[k].notes.empty(), false, [this, i, k] { copySection(k, i); });
+        m.addSubMenu("Copy dari", copy);
         m.showMenuAsync(PopupMenu::Options().withTargetComponent(secB[i]));
     }
     void askBars(int i) {
@@ -1244,7 +1267,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         Component::SafePointer<StyleCreator> safe(this);
         w->enterModalState(true, ModalCallbackFunction::create([safe, w, i](int result) {
             const double v = w->getTextEditorContents("bars").replaceCharacter(',', '.').getDoubleValue();
-            if (safe && result == 1 && v > 0) { safe->secs[i].bars = jlimit(0.5, 9999.0, v); safe->fit(); }
+            if (safe && result == 1 && v > 0) { safe->setBars(i, v); }
         }), true);
     }
     void importMidi(const File& file, double at) {
