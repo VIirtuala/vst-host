@@ -57,6 +57,7 @@ public:
     }
     // Style Creator: tiap track memakai channel 10 ke atas (track 16 = metronome)
     std::atomic<int> creatorTrack { -1 };
+    std::atomic<bool> external { false };   // true: not dimainkan dari style Creator
     struct Head : AudioPlayHead {
         std::atomic<double> bpm { 110.0 }, ppq { 0.0 }; std::atomic<bool> playing { false };
         Optional<PositionInfo> getPosition() const override {
@@ -411,6 +412,7 @@ private:
                 }
     }
     void tick() {
+        if (external) { release(); wait += rate * 15.0 / tempo; return; }
         if (step == 16) {
             step = 0;
             const int next = pending.exchange(-1);
@@ -757,8 +759,9 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     struct Ticker : Timer { std::function<void()> f; void timerCallback() override { f(); } } autosave, midiPoll;
     bool midiDown[128] {};
     void pollMidi() {   // keyboard MIDI: nyalakan tuts (channel 3); suaranya sudah dibunyikan Engine
-        if (playing && !e.head.playing) e.head.ppq = pos;
-        e.head.bpm = tempo.getValue(); e.head.playing = playing;
+        const bool run = playing || running;
+        if (run && !e.head.playing) e.head.ppq = running ? livePos : pos;
+        e.head.bpm = running ? (double) e.tempo.load() : tempo.getValue(); e.head.playing = run;
         for (int k = 0; k < 128; ++k) {
             const bool d = isShowing() && e.keys.isNoteOnForChannels(0xffff, k);
             if (d == midiDown[k]) continue;
@@ -768,7 +771,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     }
     VST3PluginFormat vst3; StringArray vstPaths; std::unique_ptr<AudioPluginInstance> tp[maxTracks];
     bool rev[maxTracks] {}, dly[maxTracks] {};
-    std::unique_ptr<PluginWindow> win[maxTracks]; std::atomic<int> winWire[2] { {0}, {1} }; int tried[maxTracks] {};
+    std::unique_ptr<PluginWindow> win[maxTracks]; std::atomic<int> winWire[2] { {0}, {1} }; int tried[maxTracks] {}; bool showNew[maxTracks] {};
     void dropVst(int i) { win[i].reset(); e.cOff(i); e.setTrackVst(i, nullptr); tp[i].reset(); tried[i] = 0; }
     String vstState[maxTracks]; bool wasOpen[maxTracks] {};
     void grab(int i) {
@@ -931,9 +934,10 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         lastXml = makeXml()->toString();
         midiPoll.f = [this] { pollMidi(); keys.refresh(); syncVel(); }; midiPoll.startTimer(20);
         autosave.f = [this] { watchVst(); autoSave(); }; autosave.startTimer(1000);
+        live.f = [this] { liveTick(); };
     }
     ~StyleCreator() override {
-        midiPoll.stopTimer(); autosave.stopTimer(); grabAll(); autoSave(); kb.removeListener(this); for (auto& w : win) w.reset();
+        live.stopTimer(); midiPoll.stopTimer(); autosave.stopTimer(); grabAll(); autoSave(); kb.removeListener(this); for (auto& w : win) w.reset();
         for (int i = 0; i < maxTracks; ++i) e.setTrackVst(i, nullptr);
     }
     void paint(Graphics& g) override { g.fillAll(Colour(0xff333849)); g.setColour(Colours::white); g.drawText("ZOOM", 1486, 62, 60, 30, Justification::left);
@@ -949,7 +953,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         s->name.setText("Track " + String(i + 1), dontSendNotification); s->name.setEditable(false, true); s->name.setJustificationType(Justification::centred);
         s->name.addMouseListener(this, false);
         fillInstruments(s->inst);
-        s->inst.setTextWhenNothingSelected("Instrument"); s->inst.onChange = [this, i] { dropVst(i); vstState[i].clear(); setup(i); pick(i); };
+        s->inst.setTextWhenNothingSelected("Instrument"); s->inst.onChange = [this, i] { dropVst(i); vstState[i].clear(); showNew[i] = true; setup(i); pick(i); };
         s->cta.addItem("Bypass", 1); s->cta.addItem("Inherit Chord", 2); s->cta.setSelectedId(i == 0 || i == 7 ? 1 : 2);
         s->efx.onClick = [this, i] { efxMenu(i); };
         for (auto* k : { &s->revK, &s->dlyK }) { k->setRange(0, 100, 1); k->onValueChange = [this, s, i] {
@@ -973,6 +977,63 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     }
     void refreshInstruments() { for (auto* s : strips) fillInstruments(s->inst); }
     StringArray trackNames() const { StringArray a; for (auto* s : strips) a.add(s->name.getText()); return a; }
+    // ---- pemutar layar utama ----
+    Ticker live; bool liveOn = false, running = false; int liveSec = 8, liveVar = 8, liveNext = -1; double livePos = 0, liveMs = 0;
+    struct Voice { int track, key; double end; }; std::vector<Voice> voices;
+    bool hasNotes() const { for (auto& s : secs) if (!s.notes.empty()) return true; return false; }
+    void liveEnable(bool on) {
+        liveSilence(); running = false; liveNext = -1; liveOn = on; e.external = on;
+        if (on) { for (int i = 0; i < tracks; ++i) setup(i); if (secs[liveVar].notes.empty()) liveVar = 8; liveSec = liveVar; live.startTimer(5); }
+        else live.stopTimer();
+    }
+    void liveLoad(const File& f) {
+        liveSilence();
+        if (current != f) { refreshInstruments(); loadStyle(f); }
+        e.tempo = roundToInt(tempo.getValue()); liveEnable(true);
+    }
+    void liveSelect(int i) {
+        if (i >= 8 && i < 16) liveVar = i;
+        if (running) liveNext = i; else liveSec = i;
+    }
+    void liveSilence() { for (auto& v : voices) e.cNote(v.track, v.key, 0); voices.clear(); }
+    // track "Inherit Chord" mengikuti chord tangan kiri dan TRANS
+    int liveKey(const CNote& n) {
+        if (strips[n.track]->cta.getSelectedId() != 2) return n.key;
+        int key = n.key + e.trans;
+        if (e.acmp) {
+            const int base = root.getSelectedId() - 1, type = e.type;
+            if ((type == 1 || type == 3) && (n.key - base + 120) % 12 == 4) --key;
+            const int shift = (e.root - base + 12) % 12; key += shift > 6 ? shift - 12 : shift;
+        }
+        return jlimit(0, 127, key);
+    }
+    void liveEvents(double from, double to) {
+        for (int i = (int) voices.size(); --i >= 0;)
+            if (voices[(size_t) i].end <= to) { e.cNote(voices[(size_t) i].track, voices[(size_t) i].key, 0); voices.erase(voices.begin() + i); }
+        for (auto& n : secs[liveSec].notes)
+            if (n.start > from && n.start <= to && n.start < secs[liveSec].bars * barLen() && audible(n.track)) {
+                const int k = liveKey(n); e.cNote(n.track, k, n.vel / 127.0f); voices.push_back({ n.track, k, n.start + n.len });
+            }
+    }
+    void liveEnter(int s) { liveSilence(); liveSec = s; liveNext = -1; livePos = 0; liveEvents(-0.001, 0.0001); }
+    void liveTick() {
+        if (!e.playing || isVisible()) {
+            if (running) { running = false; liveSilence(); liveNext = -1; if (liveSec < 8 || liveSec > 15) liveSec = liveVar; }
+            return;
+        }
+        const double ms = Time::getMillisecondCounterHiRes();
+        if (!running) { running = true; liveMs = ms; liveEnter(liveSec); return; }
+        const double len = secs[liveSec].bars * barLen(), bar = barLen();
+        const double to = jmin(len, livePos + (ms - liveMs) * e.tempo / 60000.0); liveMs = ms;
+        const bool newBar = std::floor(to / bar) > std::floor(livePos / bar);
+        if (liveNext >= 0 && (newBar || to >= len)) { liveEnter(liveNext); return; }
+        if (to < len) { liveEvents(livePos, to); livePos = to; return; }
+        const int dest = secs[liveSec].dest;
+        if (dest >= 2) liveEnter(dest - 2);
+        else if (dest == 1) liveEnter(liveVar);
+        else if (liveSec >= 21) { liveSec = liveVar; running = false; liveSilence(); e.stop(); }
+        else liveEnter(liveSec >= 8 && liveSec < 16 ? liveSec : liveVar);
+    }
     void layoutMixer() {
         for (int i = 0; i < strips.size(); ++i) strips[i]->setBounds(i * 214, 0, 210, 150);
         plus.setBounds(tracks * 214 + 4, 53, 44, 44); plus.setEnabled(tracks < maxTracks); mixer.setSize(tracks * 214 + 56, 150); pick(track);
@@ -1006,7 +1067,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         for (auto* d : found) if (d->isInstrument) { tp[i] = fm.createPluginInstance(*d, 44100, e.block, error); break; }
         if (tp[i]) {
             MemoryBlock m; if (vstState[i].isNotEmpty() && m.fromBase64Encoding(vstState[i])) tp[i]->setStateInformation(m.getData(), (int) m.getSize());
-            tp[i]->setPlayHead(&e.head); e.setTrackVst(i, tp[i].get()); grab(i); showVst(i); }
+            tp[i]->setPlayHead(&e.head); e.setTrackVst(i, tp[i].get()); grab(i); if (showNew[i]) showVst(i); showNew[i] = false; }
         else AlertWindow::showMessageBoxAsync(MessageBoxIconType::WarningIcon, "VST", "Gagal memuat: " + error);
     }
     void setup(int i) {
@@ -1266,7 +1327,7 @@ struct Canvas : Component, private Timer {
             b->onClick = [this, i] { pickStyle(i); };
             b->edit = [this, i] {
                 const File f = styleFiles[i]; if (!f.existsAsFile()) return;
-                pickStyle(i); show(true); if (f.hasFileExtension("vstyle")) maker->loadStyle(f); };
+                pickStyle(i); show(true); };
         }
         for (int i = 0; i < 3; ++i) faders[i] = fader({ 1566 + i * 111, 196, 104, 116 }, i == 0 ? 3 : i == 1 ? 0 : 4, 0);
         const char* parts3[] = { "LEFT", "RH 1", "RH 2" };
@@ -1347,10 +1408,22 @@ struct Canvas : Component, private Timer {
         mixScroll->onValueChange = [this] { mixOff = (int) mixScroll->getValue(); layoutMixer(); repaint(); };
         for (int i = 0; i < numTracks; ++i) {
             const int ch = i == 1 ? 1 : i == 2 ? 2 : i == 7 ? 9 : -1;
-            auto* sb = btn("S", { 0, 610, 24, 24 }, [this] { soon(); });
+            auto* sb = btn("S", { 0, 610, 24, 24 }, [] {});
             auto* m = btn("M", { 0, 610, 24, 24 }, [] {});
             auto* f = fader({ 0, 640, 120, 156 }, ch, 0);
-            m->onClick = [this, m, f, ch] {
+            sb->onClick = [this, sb, i] {
+                if (!isLive() || i >= maker->tracks) { soon(); return; }
+                sb->setToggleState(!sb->getToggleState(), dontSendNotification);
+                maker->strips[i]->solo.setToggleState(sb->getToggleState(), dontSendNotification); };
+            f->onValueChange = [this, f, ch, i] {
+                if (isLive()) { if (i < maker->tracks) maker->strips[i]->vol.setValue(f->getValue()); }
+                else if (ch >= 0) e.setVolume(ch, (float) f->getValue());
+                else soon(); };
+            m->onClick = [this, m, f, ch, i] {
+                if (isLive()) {
+                    if (i >= maker->tracks) return;
+                    m->setToggleState(!m->getToggleState(), dontSendNotification);
+                    maker->strips[i]->mute.setToggleState(m->getToggleState(), dontSendNotification); return; }
                 if (ch < 0) { soon(); return; }
                 m->setToggleState(!m->getToggleState(), dontSendNotification);
                 e.setVolume(ch, m->getToggleState() ? -26.0f : (float) f->getValue()); };
@@ -1366,7 +1439,7 @@ struct Canvas : Component, private Timer {
             const uint32 off = i < 8 ? 0xff7fd4ff : i < 16 ? 0xff7ee87e : i < 20 ? 0xffffd800 : i == 20 ? 0xffff8c00 : 0xffc4143c;
             const uint32 on  = i < 8 ? 0xffb8ecff : i < 16 ? 0xffb4ffb4 : i < 20 ? 0xffffff4d : i == 20 ? 0xffffab33 : 0xffff2d55;
             auto* b = partsB[i] = add(new LampButton(parts[i], Colour(off), Colour(on)), { 10 + i * 1888 / 25, 824, 73, 66 });
-            b->onClick = [this, s] { if (s < 0) soon(); else if (e.playing) e.pending = s; else e.section = s; };
+            b->onClick = [this, s, i] { if (isLive()) maker->liveSelect(i); else if (s < 0) soon(); else if (e.playing) e.pending = s; else e.section = s; };
             if (s >= 0) secBtn[s] = b;
         }
         page = true;
@@ -1604,15 +1677,32 @@ private:
     }
     void show(bool c) {
         creator = c; list.reset(); closeLearn();
-        if (c && !maker) { maker = std::make_unique<StyleCreator>(e); addChildComponent(*maker); maker->setTopLeftPosition(0, 40); maker->onBack = [this] { show(false); }; }
+        if (c) ensureMaker();
         if (maker && c) maker->refreshInstruments();
         if (maker && !c) styleTracks = maker->trackNames();
-        if (maker) { maker->setVisible(c); if (c) { e.stop(); maker->toFront(false); } }
+        if (maker) { maker->setVisible(c); if (c) { e.stop(); maker->toFront(false); } else { maker->liveEnable(maker->hasNotes()); syncMixer(); } }
         for (auto* w : pageA) w->setVisible(!c);
         for (auto* w : pageB) w->setVisible(c);
         closePops();
         if (!c) { layoutMixer(); refreshStyles(); }
         repaint();
+    }
+    bool isLive() const { return maker != nullptr && maker->liveOn; }
+    void ensureMaker() {
+        if (maker) return;
+        maker = std::make_unique<StyleCreator>(e); addChildComponent(*maker); maker->setTopLeftPosition(0, 40); maker->onBack = [this] { show(false); };
+    }
+    void stopLive() { if (isLive()) { maker->liveEnable(false); syncMixer(); } }
+    // fader, S, M layar utama mengikuti track style
+    void syncMixer() {
+        for (int i = 0; i < numTracks; ++i) {
+            const bool has = isLive() && i < maker->tracks;
+            mixF[i]->setValue(has ? maker->strips[i]->vol.getValue() : 0.0, dontSendNotification);
+            soloB[i]->setToggleState(has && maker->strips[i]->solo.getToggleState(), dontSendNotification);
+            muteB[i]->setToggleState(has && maker->strips[i]->mute.getToggleState(), dontSendNotification);
+            const int ch = i == 1 ? 1 : i == 2 ? 2 : i == 7 ? 9 : -1;
+            if (!isLive() && ch >= 0) e.setVolume(ch, 0.0f);
+        }
     }
     // hanya 8 track yang tampil; sisanya dilihat dengan menggeser slider
     void layoutMixer() {
@@ -1627,7 +1717,8 @@ private:
     static File file(const String& n) { return File::getSpecialLocation(File::userApplicationDataDirectory).getChildFile(n); }
     void loadFont(const File& f) {
         const bool ok = e.load(f);
-        if (ok) { file("PCArrangerSF2.txt").replaceWithText(e.fontPaths().joinIntoString("\n")); for (int p = 0; p < 3; ++p) setInstrument(p, inst[p]); }
+        if (ok) { file("PCArrangerSF2.txt").replaceWithText(e.fontPaths().joinIntoString("\n")); for (int p = 0; p < 3; ++p) setInstrument(p, inst[p]);
+            if (maker) { maker->refreshInstruments(); if (maker->liveOn) for (int i = 0; i < maker->tracks; ++i) maker->setup(i); } }
         message = ok ? "SoundFont: " + f.getFileName() : String("Gagal memuat SoundFont");
     }
     // Penyimpanan default: Documents/V Arranger/Style dan Documents/V Arranger/Instrument
@@ -1698,9 +1789,10 @@ private:
         const File f = styleFiles[i]; if (!f.existsAsFile()) return;
         styleSel = f; styleDir = f.getParentDirectory(); hue = i / 16.0f;
         styleTracks.clear();
-        if (f.hasFileExtension("pcstyle")) useStyle(f.getFileNameWithoutExtension());
+        if (f.hasFileExtension("pcstyle")) { stopLive(); useStyle(f.getFileNameWithoutExtension()); }
         else {   // style dari Style Creator
             styleName.clear(); for (auto& v : e.drum) for (auto& r : v) for (auto& b : r) b = false; shown = -1;
+            ensureMaker(); maker->liveLoad(f); syncMixer();
             if (const auto x = parseXML(f)) {
                 e.tempo = x->getIntAttribute("tempo", 110);
                 for (auto* t : x->getChildWithTagNameIterator("TRACK")) styleTracks.add(t->getStringAttribute("name"));
@@ -1747,6 +1839,7 @@ private:
         m.addItem("Hapus Semua SoundFont", [this] {
             list.reset(); e.clearFonts(); file("PCArrangerSF2.txt").deleteFile();
             for (int p = 0; p < 3; ++p) refresh(p);
+            if (maker) maker->refreshInstruments();
             message = "SoundFont dikosongkan, silakan Load SoundFont"; });
         m.showMenuAsync({});
     }
@@ -1991,13 +2084,16 @@ private:
     void timerCallback() override {
         const char* types[] = { "", "m", "7", "m7", "maj7" };
         const char* roots[] = { "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B" };
-        info = String(e.playing ? "PLAY" : "STOP") + "  |  " + sectionNames[e.section] + "  |  " + roots[e.root] + types[e.type] + "  |  " + message;
+        info = String(e.playing ? "PLAY" : "STOP") + "  |  " + (isLive() ? StyleCreator::secName(maker->liveSec) : String(sectionNames[e.section])) + "  |  " + roots[e.root] + types[e.type] + "  |  " + message;
         acmp->setToggleState(e.acmp, dontSendNotification);
         syncA->setToggleState(e.syncStart && !e.playing, dontSendNotification);
         syncB->setToggleState(e.syncStop, dontSendNotification);
         play->setToggleState(e.playing, dontSendNotification);
         saveB->setToggleState(saving, dontSendNotification);
-        for (int i = 0; i < 5; ++i) secBtn[i]->setToggleState(e.section == i, dontSendNotification);
+        for (int i = 0; i < 25; ++i) {
+            const int k = i == 0 ? Intro : i == 8 ? MainA : i == 9 ? MainB : i == 16 ? Fill : i == 21 ? Ending : -1;
+            partsB[i]->setToggleState(isLive() ? i == maker->liveSec : k == e.section, dontSendNotification);
+        }
         const int v = e.section == MainB ? 1 : 0;
         if (v != shown) {
             shown = v;
