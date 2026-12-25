@@ -700,7 +700,7 @@ struct CStrip : Component {
 struct StyleCreator : Component, private Timer, private MidiKeyboardState::Listener {
     static constexpr int numSec = 25, maxTracks = 16, rowH = 12;
     struct Grid : Component, FileDragAndDropTarget {
-        StyleCreator& o; Point<int> from; Rectangle<int> band; int drawing = -1, hit = -1; bool right = false, shifted = false; int resizing = 0; double fixedEnd = 0; std::vector<std::pair<int, CNote>> moving;
+        StyleCreator& o; Point<int> from; Rectangle<int> band; int drawing = -1, hit = -1; bool right = false, shifted = false; int resizing = 0; bool adding = false; std::vector<bool> kept; std::vector<std::pair<int, CNote>> moving;
         Grid(StyleCreator& s) : o(s) {}
         bool isInterestedInFileDrag(const StringArray& files) override { return files.size() > 0 && File(files[0]).hasFileExtension("mid;midi"); }
         void filesDropped(const StringArray& files, int x, int) override { o.importMidi(File(files[0]), std::floor(x / o.ppb / o.snapLen()) * o.snapLen()); }
@@ -734,7 +734,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
                 if (v[i].track != o.track) continue;
                 const auto r = rect(v[i]).expanded(2, 0);
                 if (!r.contains(p)) continue;
-                const int zone = jlimit(2, 7, r.getWidth() / 3);
+                const int zone = jlimit(2, 5, r.getWidth() / 4);
                 index = i;
                 return p.x >= r.getRight() - zone ? 1 : p.x < r.getX() + zone ? -1 : 0;
             }
@@ -749,35 +749,44 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
             from = ev.getPosition(); drawing = -1; hit = -1; right = ev.mods.isPopupMenu(); shifted = false; moving.clear();
             auto& v = o.sec().notes;
             for (int i = (int) v.size(); --i >= 0;) if (v[i].track == o.track && rect(v[i]).contains(from)) { hit = i; break; }
-            resizing = 0;
+            resizing = 0; adding = !right && (ev.mods.isCommandDown() || ev.mods.isShiftDown());
             if (right) return;
+            if (adding) {   // CTRL / SHIFT: tambah atau lepas dari blok
+                if (hit >= 0) { v[hit].sel = !v[hit].sel; if (!v[hit].sel) hit = -1; }
+                kept.clear(); for (auto& n : v) kept.push_back(n.sel);
+                repaint(); return;
+            }
             int edge = -1;
             if (const int side = edgeAt(from, edge); side != 0) {
-                o.clearSel(); v[edge].sel = true; hit = edge; resizing = side; fixedEnd = v[edge].start + v[edge].len; repaint(); return;
+                if (!v[edge].sel) { o.clearSel(); v[edge].sel = true; }
+                hit = edge; resizing = side;
+                for (int i = 0; i < (int) v.size(); ++i) if (v[i].sel && v[i].track == o.track) moving.push_back({ i, v[i] });
+                repaint(); return;
             }
-            if (!o.drawMode) {
-                if (hit >= 0 && !v[hit].sel && !(ev.mods.isCommandDown() || ev.mods.isShiftDown())) { o.clearSel(); v[hit].sel = true; repaint(); }
-                return;
-            }
-            if (hit >= 0) { v.erase(v.begin() + hit); repaint(); return; }
+            if (hit >= 0) { if (!v[hit].sel) { o.clearSel(); v[hit].sel = true; repaint(); } return; }
+            if (!o.drawMode) return;
             o.clearSel();
             v.push_back({ o.track, jlimit(0, 127, 127 - from.y / rowH), std::floor(from.x / o.ppb / o.snapLen()) * o.snapLen(), o.snapLen(), true, o.newVel });
             drawing = (int) v.size() - 1; o.blip(v.back().key, v.back().vel); repaint();
         }
         void mouseDrag(const MouseEvent& ev) override {
-            if (resizing != 0) {
-                if (hit < 0 || !ev.mouseWasDraggedSinceMouseDown()) return;
+            auto& v = o.sec().notes;
+            if (resizing != 0) {   // semua not yang diblok berubah sama panjang
+                if (!ev.mouseWasDraggedSinceMouseDown()) return;
                 if (!shifted) { o.silence(); shifted = true; }
-                auto& n = o.sec().notes[(size_t) hit];
-                const double q = o.snapLen(), x = std::round(ev.x / o.ppb / q) * q;
-                if (resizing > 0) n.len = jmax(q, x - n.start);
-                else { n.start = jmax(0.0, jmin(x, fixedEnd - q)); n.len = fixedEnd - n.start; }
+                const double q = o.snapLen(), d = std::round((ev.x - from.x) / o.ppb / q) * q;
+                for (auto& m : moving) if (m.first < (int) v.size()) {
+                    auto& n = v[m.first]; const auto& was = m.second; const double shortest = jmin(q, was.len), end = was.start + was.len;
+                    if (resizing > 0) n.len = jmax(shortest, was.len + d);
+                    else { n.start = jlimit(0.0, end - shortest, was.start + d); n.len = end - n.start; }
+                }
             }
-            else if (drawing >= 0 && !right) { auto& n = o.sec().notes[drawing]; const double q = o.snapLen(); n.len = jmax(q, std::ceil((ev.x / o.ppb - n.start) / q) * q); }
-            else if (!right && !o.drawMode && hit >= 0) { if (ev.mouseWasDraggedSinceMouseDown()) drag(ev); }
-            else if ((right || !o.drawMode) && ev.mouseWasDraggedSinceMouseDown()) {   // blok not
+            else if (drawing >= 0 && !right) { auto& n = v[drawing]; const double q = o.snapLen(); n.len = jmax(q, std::ceil((ev.x / o.ppb - n.start) / q) * q); }
+            else if (!right && hit >= 0) { if (ev.mouseWasDraggedSinceMouseDown()) drag(ev); }
+            else if ((right || adding || !o.drawMode) && ev.mouseWasDraggedSinceMouseDown()) {   // blok not
                 band = Rectangle<int>(from, ev.getPosition()).expanded(1);
-                for (auto& n : o.sec().notes) n.sel = n.track == o.track && band.intersects(rect(n));
+                for (int i = 0; i < (int) v.size(); ++i)
+                    v[i].sel = (adding && i < (int) kept.size() && kept[(size_t) i]) || (v[i].track == o.track && band.intersects(rect(v[i])));
             }
             repaint();
         }
@@ -798,21 +807,18 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
             if (v[hit].key != before && !o.playing) o.blip(v[hit].key, v[hit].vel);
         }
         void mouseUp(const MouseEvent& ev) override {
-            band = {}; drawing = -1; moving.clear();
-            if (resizing != 0) { resizing = 0; repaint(); return; }
+            band = {}; drawing = -1; moving.clear(); resizing = 0;
             if (!ev.mouseWasDraggedSinceMouseDown()) {
                 auto& v = o.sec().notes;
                 if (right) {
                     if (hit >= 0 && !v[hit].sel) { o.clearSel(); v[hit].sel = true; }
                     o.editMenu(from.x / o.ppb);
-                } else if (!o.drawMode) {
-                    const bool add = ev.mods.isCommandDown() || ev.mods.isShiftDown();
-                    const bool on = hit >= 0 && (add ? !v[hit].sel : true);
-                    if (!add) o.clearSel();
-                    if (hit >= 0) v[hit].sel = on; else if (!add) o.seek(from.x / o.ppb);   // klik kosong: pilih bar awal play
+                } else if (!adding) {
+                    if (o.drawMode) { if (hit >= 0 && hit < (int) v.size()) { v.erase(v.begin() + hit); o.silence(); } }
+                    else { o.clearSel(); if (hit >= 0) v[hit].sel = true; else o.seek(from.x / o.ppb); }   // klik kosong: pilih bar awal play
                 }
             }
-            repaint();
+            hit = -1; repaint();
         }
     };
     Engine& e;
@@ -832,7 +838,12 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     VST3PluginFormat vst3; StringArray vstPaths; std::unique_ptr<AudioPluginInstance> tp[maxTracks];
     bool rev[maxTracks] {}, dly[maxTracks] {};
     std::unique_ptr<PluginWindow> win[maxTracks]; std::atomic<int> winWire[2] { {0}, {1} }; int tried[maxTracks] {}; bool showNew[maxTracks] {};
-    void dropVst(int i) { win[i].reset(); e.cOff(i); e.setTrackVst(i, nullptr); tp[i].reset(); tried[i] = 0; }
+    std::multimap<String, std::unique_ptr<AudioPluginInstance>> spare; std::map<String, PluginDescription> descs; String tpPath[maxTracks];
+    void dropVst(int i) {
+        win[i].reset(); e.cOff(i); e.setTrackVst(i, nullptr);
+        if (tp[i] && spare.size() < 16) spare.emplace(tpPath[i], std::move(tp[i]));   // disimpan untuk style berikutnya
+        tp[i].reset(); tried[i] = 0;
+    }
     String vstState[maxTracks]; bool wasOpen[maxTracks] {};
     void grab(int i) {
         if (!tp[i]) return;
@@ -1122,9 +1133,18 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         const int k = strips[i]->inst.getSelectedId() - 1000;
         dropVst(i); tried[i] = k + 1000;
         if (!isPositiveAndBelow(k, vstPaths.size())) return;
-        OwnedArray<PluginDescription> found; vst3.findAllTypesForFile(found, vstPaths[k]);
-        AudioPluginFormatManager fm; fm.addFormat(new VST3PluginFormat()); String error = "bukan VST3 instrumen";
-        for (auto* d : found) if (d->isInstrument) { tp[i] = fm.createPluginInstance(*d, 44100, e.block, error); break; }
+        const String path = vstPaths[k]; String error = "bukan VST3 instrumen";
+        const auto old = spare.find(path);
+        if (old != spare.end() && vstState[i].isNotEmpty()) { tp[i] = std::move(old->second); spare.erase(old); tp[i]->reset(); }
+        else {
+            if (descs.count(path) == 0) {
+                OwnedArray<PluginDescription> found; vst3.findAllTypesForFile(found, path);
+                for (auto* d : found) if (d->isInstrument) { descs[path] = *d; break; }
+            }
+            AudioPluginFormatManager fm; fm.addFormat(new VST3PluginFormat());
+            if (descs.count(path) != 0) tp[i] = fm.createPluginInstance(descs[path], 44100, e.block, error);
+        }
+        tpPath[i] = path;
         if (tp[i]) {
             MemoryBlock m; if (vstState[i].isNotEmpty() && m.fromBase64Encoding(vstState[i])) tp[i]->setStateInformation(m.getData(), (int) m.getSize());
             tp[i]->setPlayHead(&e.head); e.setTrackVst(i, tp[i].get()); grab(i); if (showNew[i]) showVst(i); showNew[i] = false; }
