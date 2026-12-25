@@ -16,6 +16,8 @@ public:
     std::atomic<int> split { 60 }, trans { 0 }, oct { 0 };
     std::atomic<bool> playing { false }, acmp { true }, syncStart { true }, syncStop { false };
     std::atomic<int> section { MainA }, pending { -1 }, root { 0 }, type { 0 }, tempo { 110 };
+    std::atomic<int> fingering { 0 }, bassNote { -1 };   // 0 = fingered, 1 = multi finger, 2 = fingered on bass
+    void wake() { const ScopedLock l(lock); restoreLevel(); }
     std::atomic<bool> drum[2][3][16] {};
 
     AudioPluginInstance* vst[3] {};
@@ -426,18 +428,36 @@ private:
             if (m.isController() && m.getControllerNumber() == 64 && !pedal && down.none()) for (int p = 0; p < 3; ++p) quiet(p);
         }
     }
-    void detect() {
-        if (held.size() < 3) return;
-        int mask = 0;
-        for (int k : held) mask |= 1 << (k % 12);
+    bool match(int mask) {
         const int shapes[] = { 0x091, 0x089, 0x491, 0x489, 0x891 };  // maj min 7 m7 maj7
         for (int t = 0; t < 5; ++t)
             for (int r = 0; r < 12; ++r)
-                if ((((shapes[t] << r) | (shapes[t] >> (12 - r))) & 0xfff) == mask) {
-                    root = r; type = t;
-                    if (syncStart && !playing) start();
-                    return;
-                }
+                if ((((shapes[t] << r) | (shapes[t] >> (12 - r))) & 0xfff) == mask) { root = r; type = t; return true; }
+        return false;
+    }
+    void detect() {
+        const int mode = fingering;
+        if (held.isEmpty() || (mode != 1 && held.size() < 3)) return;
+        int mask = 0, low = 127, high = 0;
+        for (int k : held) { mask |= 1 << (k % 12); low = jmin(low, k); high = jmax(high, k); }
+        bool found = held.size() >= 3 && match(mask);
+        int slash = -1;
+        if (mode == 2) {   // nada terendah menjadi bass
+            // bass di luar akord (mis. C/D): kenali akord dari nada di atasnya
+            if (!found && held.size() >= 4) {
+                int upper = 0; for (int k : held) if (k != low) upper |= 1 << (k % 12);
+                found = match(upper);
+            }
+            if (found) slash = low % 12;
+        }
+        if (!found && mode == 1 && held.size() <= 3) {   // satu jari: nada tertinggi = root
+            bool white = false, black = false;
+            for (int k : held) if (k != high) (MidiMessage::isMidiNoteBlack(k) ? black : white) = true;
+            root = high % 12; type = black && white ? 3 : black ? 1 : white ? 2 : 0; found = true;
+        }
+        if (!found) return;
+        bassNote = slash;
+        if (syncStart && !playing) start();
     }
     void tick() {
         if (external) { release(); wait += rate * 15.0 / tempo; return; }
@@ -456,7 +476,8 @@ private:
         if (acmp && step % 4 == 0) {
             release();
             const int third = (type == 1 || type == 3) ? 3 : 4;
-            bass = 36 + (root + trans + 12) % 12 + (step % 8 == 0 ? 0 : 7);
+            const int on2 = bassNote; const bool slash = on2 >= 0 && on2 != root;
+            bass = 36 + ((slash ? on2 : root.load()) + trans + 12) % 12 + (slash || step % 8 == 0 ? 0 : 7);
             note(1, bass, 0.85f);
             for (int i : { 0, third, 7, type == 4 ? 11 : (type >= 2 ? 10 : 12) }) {
                 chordOn.add(55 + (root + i + 5 + trans + 12) % 12);
@@ -607,11 +628,11 @@ struct PluginWindow : DocumentWindow {
 };
 
 struct StyleButton : TextButton {
-    std::function<void()> edit;
+    std::function<void()> edit; String item = "Edit Style";
     using TextButton::TextButton;
     void mouseDown(const MouseEvent& ev) override {
         if (!ev.mods.isPopupMenu()) { TextButton::mouseDown(ev); return; }
-        PopupMenu m; m.addItem("Edit Style", edit); m.showMenuAsync({});
+        PopupMenu m; m.addItem(item, edit); m.showMenuAsync({});
     }
     void mouseUp(const MouseEvent& ev) override { if (!ev.mods.isPopupMenu()) TextButton::mouseUp(ev); }
 };
@@ -698,7 +719,7 @@ struct CStrip : Component {
     }
 };
 struct StyleCreator : Component, private Timer, private MidiKeyboardState::Listener {
-    static constexpr int numSec = 25, maxTracks = 16;
+    static constexpr int numSec = 25, numPads = 4, numAll = numSec + numPads, maxTracks = 16;
     int rowH = 12;   // tinggi baris not, diubah dengan CTRL + gulir
     struct Grid : Component, FileDragAndDropTarget {
         StyleCreator& o; Point<int> from; Rectangle<int> band; int drawing = -1, hit = -1; bool right = false, shifted = false; int resizing = 0; bool adding = false; std::vector<bool> kept; std::vector<std::pair<int, CNote>> moving;
@@ -880,14 +901,14 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         win[i]->setVisible(true); stayAbove(*win[i], *this); win[i]->toFront(true);
         win[i]->setMinimised(false); if (win[i]->getY() < 40 || win[i]->getX() < 0) win[i]->setTopLeftPosition(60, 60);   // jangan sampai di luar layar
     }
-    std::vector<CNote> pads[4]; TextButton back { "KEMBALI" };
+    TextButton padB[numPads]; TextButton back { "KEMBALI" };
     Slider gridScroll { Slider::LinearHorizontal, Slider::NoTextBox };
     std::function<void()> onBack; File current, saveDir; String lastXml;
-    CSection secs[numSec]; std::vector<CNote> clip;
+    CSection secs[numAll]; std::vector<CNote> clip;
     int cur = 0, track = 0, tracks = 8, lastClick = -1, newVel = 100; std::map<int, int> recVel; double ppb = 100, pos = 0, lastMs = 0; bool drawMode = true, playing = false;
     Label title; Slider tempo { Slider::IncDecButtons, Slider::TextBoxLeft }, zoom { Slider::LinearHorizontal, Slider::NoTextBox }, keyScroll { Slider::LinearVertical, Slider::NoTextBox };
     ComboBox meter, root, snap, barBox; double shownLen = 0.0; Slider velBox { Slider::IncDecButtons, Slider::TextBoxLeft }; TextButton toFolder { "KE" };
-    TextButton save { "SIMPAN" }, open { "BUKA" }, preview { "PREVIEW\nklik: add picture" }, plus { "+" };
+    TextButton save { "SIMPAN" }, open { "BUKA" }, preview { "PREVIEW" }, plus { "+" };
     TextButton tool[6] { TextButton(String::fromUTF8("\xe2\x86\x96 SELECT")), TextButton(String::fromUTF8("\xe2\x9c\x8e DRAW")), TextButton("METRONOME"), TextButton("RECORD"), TextButton("PLAY"), TextButton("STOP") };
     TextButton undoB { String::fromUTF8("\xe2\x86\xb6 UNDO") };
     TextButton secB[numSec]; ImageComponent picture; File pictureFile;
@@ -956,13 +977,13 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     std::unique_ptr<FileChooser> chooser; std::map<int, double> recording;
 
     std::vector<CSection> last; std::vector<std::vector<CSection>> history;   // riwayat UNDO
-    std::vector<CSection> snapshot() const { return { secs, secs + numSec }; }
+    std::vector<CSection> snapshot() const { return { secs, secs + numAll }; }
     void resetHistory() { history.clear(); last = snapshot(); }
     void commit() {   // simpan satu langkah setiap kali not / jumlah bar selesai diubah
         if (ModifierKeys::currentModifiers.isAnyMouseButtonDown() || !recording.empty()) return;
         auto note = [](const CNote& a, const CNote& b) { return a.track == b.track && a.key == b.key && a.start == b.start && a.len == b.len && a.vel == b.vel; };
         bool same = true;
-        for (int i = 0; same && i < numSec; ++i)
+        for (int i = 0; same && i < numAll; ++i)
             same = secs[i].bars == last[(size_t) i].bars && std::equal(secs[i].notes.begin(), secs[i].notes.end(), last[(size_t) i].notes.begin(), last[(size_t) i].notes.end(), note);
         if (same) return;
         history.push_back(std::move(last)); last = snapshot();
@@ -973,7 +994,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         if (history.empty()) return;
         silence(); grid.drawing = grid.hit = -1; grid.resizing = 0; grid.moving.clear();
         last = std::move(history.back()); history.pop_back();
-        for (int i = 0; i < numSec; ++i) { secs[i].bars = last[(size_t) i].bars; secs[i].notes = last[(size_t) i].notes; }
+        for (int i = 0; i < numAll; ++i) { secs[i].bars = last[(size_t) i].bars; secs[i].notes = last[(size_t) i].notes; }
         clearSel(); fit();
     }
     void zoomRows(float delta, int y) {   // zoom atas-bawah, not di bawah mouse tetap di tempat
@@ -985,7 +1006,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         keys.repaint();
     }
 
-    static String secName(int i) { return i < 8 ? "INTRO " + String(i + 1) : i < 16 ? "VAR " + String(i - 7) : i < 20 ? "FILL " + String(i - 15) : i == 20 ? String("BREAK") : "END " + String(i - 20); }
+    static String secName(int i) { return i >= numSec ? "PAD " + String(i - numSec + 1) : i < 8 ? "INTRO " + String(i + 1) : i < 16 ? "VAR " + String(i - 7) : i < 20 ? "FILL " + String(i - 15) : i == 20 ? String("BREAK") : "END " + String(i - 20); }
     static File docs() { return File::getSpecialLocation(File::userDocumentsDirectory); }
     CSection& sec() { return secs[cur]; }
     double barLen() const { const String m = meter.getText(); return m.getIntValue() * 4.0 / jmax(1, m.fromFirstOccurrenceOf("/", false, false).getIntValue()); }
@@ -1005,7 +1026,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         root.setSelectedId(1); root.setBounds(730, 8, 110, 36);
         save.setBounds(850, 8, 110, 36); addAndMakeVisible(toFolder); toFolder.setBounds(964, 8, 46, 36); open.setBounds(1018, 8, 110, 36);
         toFolder.onClick = [this] { folderMenu(); }; save.onClick = [this] { saveStyle(); }; open.onClick = [this] { openStyle(); };
-        preview.setBounds(1710, 4, 180, 98); picture.setBounds(preview.getBounds()); picture.setInterceptsMouseClicks(false, false);
+        preview.setBounds(1800, 4, 90, 49); picture.setBounds(preview.getBounds()); picture.setInterceptsMouseClicks(false, false);
         preview.onClick = [this] {
             PopupMenu m; m.addItem("Add picture...", [this] {
                 chooser = std::make_unique<FileChooser>("Pilih gambar", docs(), "*.png;*.jpg;*.jpeg;*.gif");
@@ -1029,6 +1050,12 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
             secB[i].setTriggeredOnMouseDown(true);
             secB[i].onClick = [this, i] { const bool menu = ModifierKeys::currentModifiers.isPopupMenu(); select(i); if (menu) sectionMenu(i); };
         }
+        for (int i = 0; i < numPads; ++i) {
+            addAndMakeVisible(padB[i]); padB[i].setButtonText(secName(numSec + i)); padB[i].setBounds(1150 + i * 94, 8, 90, 36);
+            padB[i].setWantsKeyboardFocus(false); padB[i].setTriggeredOnMouseDown(true);
+            padB[i].onClick = [this, i] { const bool menu = ModifierKeys::currentModifiers.isPopupMenu(); select(numSec + i); if (menu) sectionMenu(numSec + i); };
+        }
+        padTick.f = [this] { padRun(); };
         view.setViewedComponent(&grid, false); view.setScrollBarsShown(true, false, false, true); view.setBounds(86, 166, 1804, 480);
         addAndMakeVisible(ruler); ruler.setBounds(86, 144, 1804, 22);
         view.moved = [this] { ruler.repaint(); keys.repaint();
@@ -1062,14 +1089,14 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         live.f = [this] { liveTick(); };
     }
     ~StyleCreator() override {
-        live.stopTimer(); midiPoll.stopTimer(); autosave.stopTimer(); grabAll(); autoSave(); kb.removeListener(this); for (auto& w : win) w.reset();
+        live.stopTimer(); padTick.stopTimer(); padStop(); midiPoll.stopTimer(); autosave.stopTimer(); grabAll(); autoSave(); kb.removeListener(this); for (auto& w : win) w.reset();
         for (int i = 0; i < maxTracks; ++i) e.setTrackVst(i, nullptr);
     }
     void paint(Graphics& g) override { g.fillAll(Colour(0xff333849)); g.setColour(Colours::white); g.drawText("ZOOM", 1486, 62, 60, 30, Justification::left); g.drawText("BAR", 172, 58, 44, 38, Justification::centredRight);
         g.setColour(Colour(0xff111111)); g.fillRoundedRectangle(838.0f, 671.0f, 300.0f, 30.0f, 5.0f);
         g.setColour(Colours::white); g.drawRoundedRectangle(838.0f, 671.0f, 300.0f, 30.0f, 5.0f, 1.0f); g.drawText("VELOCITY", 848, 671, 96, 30, Justification::centredLeft); }
     void visibilityChanged() override {
-        if (isVisible()) { for (int i = 0; i < tracks; ++i) setup(i); e.creatorTrack = track; }
+        if (isVisible()) { padStop(); for (int i = 0; i < tracks; ++i) setup(i); e.creatorTrack = track; }
         else { stopPlay(); grabAll(); autoSave(); e.creatorTrack = -1; }
     }
     void addStrip(int i) {
@@ -1105,7 +1132,40 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     // ---- pemutar layar utama ----
     Ticker live; bool liveOn = false, running = false; int liveSec = 8, liveVar = 8, liveNext = -1; double livePos = 0, liveMs = 0;
     struct Voice { int track, key; double end; }; std::vector<Voice> voices;
-    bool hasNotes() const { for (auto& s : secs) if (!s.notes.empty()) return true; return false; }
+    bool hasNotes() const { for (int i = 0; i < numSec; ++i) if (!secs[i].notes.empty()) return true; return false; }
+    // ---- PAD: sekali putar dari layar utama, mengikuti chord ----
+    struct PadNote { int pad, track, key, vel; double start, end; bool on; };
+    std::vector<PadNote> padNotes; double padPos[numPads] {}, padMs = 0; Ticker padTick;
+    void padStop(int pad = -1) {
+        for (int i = (int) padNotes.size(); --i >= 0;) {
+            auto& n = padNotes[(size_t) i];
+            if (pad >= 0 && n.pad != pad) continue;
+            if (n.on) e.cNote(n.track, n.key, 0);
+            padNotes.erase(padNotes.begin() + i);
+        }
+    }
+    bool playPad(int p) {   // false: pad kosong
+        const auto& src = secs[numSec + p];
+        if (src.notes.empty()) return false;
+        if (padNotes.empty()) padMs = Time::getMillisecondCounterHiRes();
+        padStop(p); padPos[p] = 0; e.wake();
+        const double len = src.bars * barLen();
+        for (auto& n : src.notes) if (n.start < len && audible(n.track)) {
+            setup(n.track);
+            padNotes.push_back({ p, n.track, liveKey(n), n.vel, n.start, jmin(len, n.start + n.len), false });
+        }
+        padTick.startTimer(5); return true;
+    }
+    void padRun() {
+        const double ms = Time::getMillisecondCounterHiRes(), step = (ms - padMs) * e.tempo / 60000.0; padMs = ms;
+        for (auto& v : padPos) v += step;
+        for (int i = (int) padNotes.size(); --i >= 0;) {
+            auto& n = padNotes[(size_t) i];
+            if (!n.on && padPos[n.pad] >= n.start) { n.on = true; e.cNote(n.track, n.key, n.vel / 127.0f); }
+            else if (n.on && padPos[n.pad] >= n.end) { e.cNote(n.track, n.key, 0); padNotes.erase(padNotes.begin() + i); }
+        }
+        if (padNotes.empty()) padTick.stopTimer();
+    }
     void liveEnable(bool on) {
         liveSilence(); running = false; liveNext = -1; liveOn = on; e.external = on;
         if (on) { for (int i = 0; i < tracks; ++i) setup(i); if (secs[liveVar].notes.empty()) liveVar = 8; liveSec = liveVar; live.startTimer(5); }
@@ -1129,6 +1189,10 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
             const int base = root.getSelectedId() - 1, type = e.type;
             if ((type == 1 || type == 3) && (n.key - base + 120) % 12 == 4) --key;
             const int shift = (e.root - base + 12) % 12; key += shift > 6 ? shift - 12 : shift;
+            const int low = e.bassNote;
+            if (n.track == 1 && low >= 0 && low != e.root && (n.key - base + 120) % 12 == 0) {   // track Bass: akord on bass
+                const int d = (low - e.root + 12) % 12; key += d > 6 ? d - 12 : d;
+            }
         }
         return jlimit(0, 127, key);
     }
@@ -1221,6 +1285,8 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     void select(int i) {
         if (i != cur) { clearSel(); silence(); pos = 0; }
         cur = i; for (int k = 0; k < numSec; ++k) secB[k].setToggleState(k == i, dontSendNotification);
+        for (int k = 0; k < numPads; ++k) padB[k].setToggleState(numSec + k == i, dontSendNotification);
+        if (i >= numSec && !secs[i].notes.empty()) pick(secs[i].notes.front().track);   // tampilkan track yang dipakai pad
         fit();
     }
     void fit() {
@@ -1254,10 +1320,11 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         dest.addItem("None", true, secs[i].dest == 0, [=] { go(0); });
         dest.addItem("Previous Playing", true, secs[i].dest == 1, [=] { go(1); });
         dest.addSubMenu("To Section", to);
-        m.addSubMenu("Bar (" + String(now) + ")", bar); m.addItem("Ketik jumlah bar...", [this, i] { askBars(i); }); m.addSubMenu("MIDI Plus", mp); m.addSubMenu("Tujuan", dest);
-        for (int k = 0; k < numSec; ++k) if (k != i) copy.addItem(secName(k) + " (" + barText(secs[k].bars) + " bar)", !secs[k].notes.empty(), false, [this, i, k] { copySection(k, i); });
+        m.addSubMenu("Bar (" + String(now) + ")", bar); m.addItem("Ketik jumlah bar...", [this, i] { askBars(i); });
+        if (i < numSec) { m.addSubMenu("MIDI Plus", mp); m.addSubMenu("Tujuan", dest); }
+        for (int k = 0; k < numAll; ++k) if (k != i) copy.addItem(secName(k) + " (" + barText(secs[k].bars) + " bar)", !secs[k].notes.empty(), false, [this, i, k] { copySection(k, i); });
         m.addSubMenu("Copy dari", copy);
-        m.showMenuAsync(PopupMenu::Options().withTargetComponent(secB[i]));
+        m.showMenuAsync(PopupMenu::Options().withTargetComponent(i < numSec ? secB[i] : padB[i - numSec]));
     }
     void askBars(int i) {
         auto* w = new AlertWindow("Jumlah bar " + secName(i), "Ketik jumlah bar (boleh 32, 100, atau lebih)", MessageBoxIconType::NoIcon, this);
@@ -1405,7 +1472,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         sec().notes.push_back({ track, key, it->second, jmax(0.125, (pos >= it->second ? pos : length()) - it->second), false, recVel[key] });
         recording.erase(it); grid.repaint();
     }
-    void setPicture(const File& f) { pictureFile = f; picture.setImage(ImageFileFormat::loadFrom(f)); preview.setButtonText(f.existsAsFile() ? String() : String("PREVIEW\nklik: add picture")); }
+    void setPicture(const File& f) { pictureFile = f; picture.setImage(ImageFileFormat::loadFrom(f)); preview.setButtonText(f.existsAsFile() ? String() : String("PREVIEW")); }
     std::unique_ptr<XmlElement> makeXml() {
         auto xp = std::make_unique<XmlElement>("STYLE"); auto& x = *xp;
         x.setAttribute("title", title.getText());
@@ -1415,7 +1482,8 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
             const int i = strips.indexOf(s), k = s->inst.getSelectedId() - 1000;
             t->setAttribute("revAmt", s->revK.getValue()); t->setAttribute("dlyAmt", s->dlyK.getValue()); t->setAttribute("rev", rev[i]); t->setAttribute("dly", dly[i]);
             if (isPositiveAndBelow(k, vstPaths.size())) { t->setAttribute("vst", vstPaths[k]); t->setAttribute("state", vstState[i]); } }
-        for (int p = 0; p < 4; ++p) for (auto& n : pads[p]) { auto* k = x.createNewChildElement("PAD"); k->setAttribute("p", p); k->setAttribute("t", n.track); k->setAttribute("k", n.key); k->setAttribute("s", n.start); k->setAttribute("l", n.len); k->setAttribute("v", n.vel); }
+        for (int p = 0; p < numPads; ++p) { auto* c = x.createNewChildElement("PADINFO"); c->setAttribute("p", p); c->setAttribute("bars", secs[numSec + p].bars); }
+        for (int p = 0; p < numPads; ++p) for (auto& n : secs[numSec + p].notes) { auto* k = x.createNewChildElement("PAD"); k->setAttribute("p", p); k->setAttribute("t", n.track); k->setAttribute("k", n.key); k->setAttribute("s", n.start); k->setAttribute("l", n.len); k->setAttribute("v", n.vel); }
         for (int i = 0; i < numSec; ++i) {
             auto* c = x.createNewChildElement("SECTION"); c->setAttribute("bars", secs[i].bars); c->setAttribute("plus", secs[i].midiPlus); c->setAttribute("dest", secs[i].dest);
             for (auto& n : secs[i].notes) { auto* k = c->createNewChildElement("N"); k->setAttribute("t", n.track); k->setAttribute("k", n.key); k->setAttribute("s", n.start); k->setAttribute("l", n.len); k->setAttribute("v", n.vel); }
@@ -1442,7 +1510,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     void loadStyle(const File& file) {
             const auto x = parseXML(file);
             if (!x || !x->hasTagName("STYLE")) return;
-            stopPlay(); grabAll(); autoSave(); for (auto& v : vstState) v.clear(); for (auto& p : pads) p.clear(); title.setText(file.getFileNameWithoutExtension(), dontSendNotification);
+            stopPlay(); grabAll(); autoSave(); for (auto& v : vstState) v.clear(); padStop(); for (int p = 0; p < numPads; ++p) secs[numSec + p] = {}; title.setText(file.getFileNameWithoutExtension(), dontSendNotification);
             tempo.setValue(x->getDoubleAttribute("tempo", 110)); meter.setSelectedId(x->getIntAttribute("meter", 3)); root.setSelectedId(x->getIntAttribute("root", 1));
             setPicture(File::isAbsolutePath(x->getStringAttribute("picture")) ? File(x->getStringAttribute("picture")) : File());
             while (tracks < jmin((int) maxTracks, x->getIntAttribute("tracks", 8))) { addStrip(tracks); ++tracks; }
@@ -1457,10 +1525,13 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
                     rev[t] = el->getBoolAttribute("rev"); dly[t] = el->getBoolAttribute("dly");
                     s->revK.setValue(rev[t] ? el->getDoubleAttribute("revAmt", 50) : 0.0, dontSendNotification);
                     s->dlyK.setValue(dly[t] ? el->getDoubleAttribute("dlyAmt", 50) : 0.0, dontSendNotification); s->repaint(); applyFx(t++);
+                } else if (el->hasTagName("PADINFO")) {
+                    const int p = el->getIntAttribute("p");
+                    if (isPositiveAndBelow(p, (int) numPads)) secs[numSec + p].bars = jlimit(0.5, 9999.0, el->getDoubleAttribute("bars", 1));
                 } else if (el->hasTagName("PAD")) {
                     const int p = el->getIntAttribute("p");
                     if (isPositiveAndBelow(p, 4))
-                    pads[p].push_back({ jlimit(0, tracks - 1, el->getIntAttribute("t")), jlimit(0, 127, el->getIntAttribute("k")), el->getDoubleAttribute("s"), el->getDoubleAttribute("l"), false, jlimit(1, 127, el->getIntAttribute("v", 100)) });
+                    secs[numSec + p].notes.push_back({ jlimit(0, tracks - 1, el->getIntAttribute("t")), jlimit(0, 127, el->getIntAttribute("k")), el->getDoubleAttribute("s"), el->getDoubleAttribute("l"), false, jlimit(1, 127, el->getIntAttribute("v", 100)) });
                 } else if (el->hasTagName("SECTION") && i < numSec) {
                     auto& d = secs[i++]; d.bars = jmax(0.5, el->getDoubleAttribute("bars", 1)); d.midiPlus = el->getIntAttribute("plus"); d.dest = el->getIntAttribute("dest"); d.notes.clear();
                     for (auto* n : el->getChildIterator()) d.notes.push_back({ jlimit(0, tracks - 1, n->getIntAttribute("t")), jlimit(0, 127, n->getIntAttribute("k")), n->getDoubleAttribute("s"), n->getDoubleAttribute("l"), false, jlimit(1, 127, n->getIntAttribute("v", 100)) });
@@ -1517,7 +1588,16 @@ struct Canvas : Component, private Timer {
         btn("FADE IN", { 16, 524, 104, 40 }, [this] { e.fadeIn(); });
         btn("FADE OUT", { 124, 524, 104, 40 }, [this] { e.fadeOut(); });
         const int padKeys[] = { 49, 39, 54, 56 };   // crash, clap, tamborin, cowbell
-        for (int i = 0; i < 4; ++i) btn("PAD " + String(i + 1), { 280 + i * 94, 524, 90, 40 }, [this, k = padKeys[i]] { e.pad(k); });
+        for (int i = 0; i < 4; ++i) {
+            auto* b = add(new StyleButton("PAD " + String(i + 1)), { 280 + i * 94, 524, 90, 40 });
+            b->item = "Edit";
+            b->onClick = [this, i, k = padKeys[i]] { if (!maker || !maker->playPad(i)) e.pad(k); };   // pad kosong: bunyi bawaan
+            b->edit = [this, i] { show(true); maker->select(StyleCreator::numSec + i); };
+        }
+        e.fingering = jlimit(0, 2, file("PCAFingering.txt").loadFileAsString().getIntValue());
+        multiB = btn("MULTI FINGER", { 656, 524, 176, 40 }, [this] { setFingering(1); });
+        onBassB = btn("FINGERED ON BASS", { 836, 524, 178, 40 }, [this] { setFingering(2); });
+        setFingering(-1);
         btn("PC LEARN", { 1540, 2, 100, 34 }, [this] { openLearn(false); });
         eqBtn = btn("EQ", { 496, 50, 68, 28 }, [this] { togglePop(eqPanel); });
         eqPanel.title = "EQ STYLE"; eqPanel.marks = { "60", "150", "400", "1K", "3.5K", "10K" };
@@ -1669,6 +1749,12 @@ struct Canvas : Component, private Timer {
         }
         g.setGradientFill(ColourGradient(Colour::fromHSV(hue, 0.85f, 0.2f, 1.0f), 490, 44, Colour::fromHSV(hue + 0.12f, 0.6f, 0.75f, 1.0f), 1536, 326, false));
         g.fillRect(490, 44, 1046, 282);
+        const File art = maker && (isLive() || styleName.isEmpty()) ? maker->pictureFile : File();
+        if (art.getFullPathName() != artPath) { artPath = art.getFullPathName(); artImage = art.existsAsFile() ? ImageFileFormat::loadFrom(art) : Image(); }
+        if (artImage.isValid()) {   // batas bawah sejajar dengan batas bawah bar grafik
+            Graphics::ScopedSaveState saved(g); g.reduceClipRegion(490, 44, 1046, 274);
+            g.drawImageWithin(artImage, 490, 44, 1046, 274, RectanglePlacement::fillDestination);
+        }
         for (int k = 0; k < numBars; ++k) {
             const float h = 4 + bars[k] * 160;
             const Rectangle<float> r(493 + k * 26.0f, 318 - h, 22.0f, h);
@@ -1690,7 +1776,6 @@ struct Canvas : Component, private Timer {
         g.drawText("TRANS " + String(e.trans.load()), 396, 478, 70, 24, Justification::centred);
         g.drawText("OCT " + String(e.oct.load()), 524, 478, 62, 24, Justification::centred);
         g.drawText("TEMPO " + String(e.tempo.load()), 660, 478, 98, 24, Justification::centred);
-        g.drawText("MIDI: " + String(MidiInput::getAvailableDevices().size()) + " input", 1390, 6, 220, 26, Justification::right);
         const char* mx[] = { "Rhythm", "Bass", "Chord 1", "Chord 2", "Pad", "Phrase 1", "Phrase 2", "Drums" };
         for (int i = 0; i < 8; ++i) {
             const int t = mixOff + i;
@@ -1734,10 +1819,11 @@ private:
     VST3PluginFormat vst3;
     std::map<String, std::unique_ptr<AudioPluginInstance>> pool;
     std::unique_ptr<PluginWindow> editor[3];
-    Image picture; String pictureFor { "?" }, shownName;
+    Image picture, artImage; String pictureFor { "?" }, shownName, artPath;
     std::unique_ptr<Viewport> list;
     bool locked[3] {}; float hue = 0.0f, bars[numBars] {};
     OwnedArray<Component> widgets; Array<Component*> pageA, pageB;
+    TextButton *multiB = nullptr, *onBassB = nullptr;
     TextButton *acmp, *syncA, *syncB, *play, *saveB, *secBtn[5] {};
     ToggleButton* grid[3][16];
         std::unique_ptr<FileChooser> chooser;
@@ -1878,6 +1964,10 @@ private:
             soloB[i]->setTopLeftPosition(c - 27, 610); muteB[i]->setTopLeftPosition(c + 3, 610); mixF[i]->setTopLeftPosition(c - 60, 640);
             soloB[i]->setVisible(see); muteB[i]->setVisible(see); mixF[i]->setVisible(see);
         }
+    }
+    void setFingering(int mode) {   // tekan lagi tombol yang menyala = kembali ke fingered biasa
+        if (mode >= 0) { e.fingering = e.fingering == mode ? 0 : mode; e.bassNote = -1; file("PCAFingering.txt").replaceWithText(String(e.fingering.load())); }
+        multiB->setToggleState(e.fingering == 1, dontSendNotification); onBassB->setToggleState(e.fingering == 2, dontSendNotification);
     }
     void soon() { message = "Fitur ini belum tersedia"; }
     static File file(const String& n) { return File::getSpecialLocation(File::userApplicationDataDirectory).getChildFile(n); }
@@ -2250,7 +2340,7 @@ private:
     void timerCallback() override {
         const char* types[] = { "", "m", "7", "m7", "maj7" };
         const char* roots[] = { "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B" };
-        info = String(e.playing ? "PLAY" : "STOP") + "  |  " + (isLive() ? StyleCreator::secName(maker->liveSec) : String(sectionNames[e.section])) + "  |  " + roots[e.root] + types[e.type] + "  |  " + message;
+        info = String(e.playing ? "PLAY" : "STOP") + "  |  " + (isLive() ? StyleCreator::secName(maker->liveSec) : String(sectionNames[e.section])) + "  |  " + roots[e.root] + types[e.type] + (e.bassNote >= 0 && e.bassNote != e.root ? "/" + String(roots[e.bassNote]) : String()) + "  |  " + message;
         acmp->setToggleState(e.acmp, dontSendNotification);
         syncA->setToggleState(e.syncStart && !e.playing, dontSendNotification);
         syncB->setToggleState(e.syncStop, dontSendNotification);
@@ -2364,6 +2454,7 @@ struct Window : DocumentWindow {
         if (auto* peer = getPeer()) peer->setCurrentRenderingEngine(0);   // renderer software: tanpa kedip putih
        #endif
         setVisible(true);
+        setFullScreen(true);
         if (auto* peer = getPeer()) peer->performAnyPendingRepaintsNow();
     }
     void closeButtonPressed() override { JUCEApplication::getInstance()->systemRequestedQuit(); }
