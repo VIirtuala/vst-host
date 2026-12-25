@@ -1204,8 +1204,8 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         if (e.acmp) {
             const int base = root.getSelectedId() - 1, type = e.type;
             const bool bassTrack = isBass(n.track);
-            // bass: sampai G# naik, A A# B turun; track lain: paling jauh setengah oktaf
-            auto reg = [base, bassTrack](int pc) { const int d = (pc - base + 12) % 12; return d > (bassTrack ? 8 : 6) ? d - 12 : d; };
+            // bass dan acc: sampai G# naik, A A# B turun
+            auto reg = [base](int pc) { const int d = (pc - base + 12) % 12; return d > 8 ? d - 12 : d; };
             if ((type == 1 || type == 3) && (n.key - base + 120) % 12 == 4) --key;
             const int low = e.bassNote;
             const bool onBass = bassTrack && low >= 0 && (n.key - base + 120) % 12 == 0;   // akord on bass
@@ -1789,7 +1789,8 @@ struct Canvas : Component, private Timer {
             g.setColour(Colours::white.withAlpha(0.18f));
             for (auto& r : panels) g.drawRoundedRectangle(r.toFloat(), 6.0f, 1.0f);
         }
-        drawStage(g);
+        g.setGradientFill(ColourGradient(Colour::fromHSV(hue, 0.85f, 0.2f, 1.0f), 490, 44, Colour::fromHSV(hue + 0.12f, 0.6f, 0.75f, 1.0f), 1536, 326, false));
+        g.fillRect(490, 44, 1046, 282);
         for (int k = 0; k < numBars; ++k) {
             const float h = 4 + bars[k] * 160;
             const Rectangle<float> r(493 + k * 26.0f, 318 - h, 22.0f, h);
@@ -2109,26 +2110,6 @@ private:
         closePops(); list.reset(); closeLearn();
         p.setVisible(open); if (open) p.toFront(false);
         eqBtn->setToggleState(open, dontSendNotification);
-    }
-    // Latar panel tengah: lampu panggung yang bergerak pelan
-    void drawStage(Graphics& g) {
-        const Rectangle<float> area(490.0f, 44.0f, 1046.0f, 282.0f);
-        Graphics::ScopedSaveState saved(g); g.reduceClipRegion(area.toNearestInt());
-        g.setGradientFill(ColourGradient(Colour(0xff05050c), 490, 44, Colour(0xff17132a), 490, 326, false)); g.fillRect(area);
-        const double t = Time::getMillisecondCounterHiRes() * 0.001;
-        const uint32 lamps[] = { 0xffff2d55, 0xff2d9cff, 0xffffd24a, 0xff39e07a, 0xffc04bff, 0xffff8c00 };
-        for (int i = 0; i < 6; ++i) {
-            const float x = 565.0f + i * 179.0f, y = 60.0f;
-            const float aim = x + 130.0f * (float) std::sin(t * 0.6 + i * 1.3);
-            const Colour c = Colour(lamps[i]).withRotatedHue(hue);
-            Path beam; beam.addTriangle(x, y, aim - 80.0f, 322.0f, aim + 80.0f, 322.0f);
-            g.setGradientFill(ColourGradient(c.withAlpha(0.55f), x, y, c.withAlpha(0.04f), aim, 322.0f, false)); g.fillPath(beam);
-            g.setColour(c.withAlpha(0.3f)); g.fillEllipse(aim - 80.0f, 306.0f, 160.0f, 26.0f);
-            g.setColour(c.withAlpha(0.45f)); g.fillEllipse(x - 17.0f, y - 14.0f, 34.0f, 28.0f);
-            g.setColour(Colours::white); g.fillEllipse(x - 6.0f, y - 5.0f, 12.0f, 10.0f);
-        }
-        g.setColour(Colour(0xff6b6f78)); g.fillRect(490.0f, 45.0f, 1046.0f, 3.0f); g.fillRect(490.0f, 55.0f, 1046.0f, 2.0f);   // rangka lampu
-        for (float x = 490.0f; x < 1536.0f; x += 24.0f) g.drawLine(x, 56.0f, x + 12.0f, 46.0f, 1.0f);
     }
     // Latar STYLE ELEMENT / MARKER beserta nomor 1-25
     void drawStrip(Graphics& g) {
