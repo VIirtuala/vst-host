@@ -597,7 +597,7 @@ struct CStrip : Component {
 struct StyleCreator : Component, private Timer, private MidiKeyboardState::Listener {
     static constexpr int numSec = 25, maxTracks = 16, rowH = 12;
     struct Grid : Component, FileDragAndDropTarget {
-        StyleCreator& o; Point<int> from; Rectangle<int> band; int drawing = -1, hit = -1; bool right = false;
+        StyleCreator& o; Point<int> from; Rectangle<int> band; int drawing = -1, hit = -1; bool right = false, shifted = false; std::vector<std::pair<int, CNote>> moving;
         Grid(StyleCreator& s) : o(s) {}
         bool isInterestedInFileDrag(const StringArray& files) override { return files.size() > 0 && File(files[0]).hasFileExtension("mid;midi"); }
         void filesDropped(const StringArray& files, int x, int) override { o.importMidi(File(files[0]), std::floor(x / o.ppb / o.snapLen()) * o.snapLen()); }
@@ -618,17 +618,20 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
             for (auto& n : o.sec().notes) {
                 const auto r = rect(n); const float light = 0.45f + 0.55f * n.vel / 127.0f;   // makin pelan makin gelap
                 g.setColour((n.sel ? Colours::orange : Colour(0xff4cc9ff)).withMultipliedBrightness(light).withAlpha(n.track == o.track ? 1.0f : 0.25f)); g.fillRect(r);
-                if (n.track == o.track && r.getWidth() >= 20) { g.setColour(Colours::white); g.setFont(FontOptions(10.0f, Font::bold)); g.drawText(String(n.vel), r.reduced(2, 0), Justification::centredLeft, false); }
             }
             g.setColour(Colours::white.withAlpha(0.2f)); g.fillRect(band);
             g.setColour(Colours::red); g.fillRect((int) (o.pos * o.ppb), 0, 2, getHeight());
         }
         void mouseDown(const MouseEvent& ev) override {
             o.grabKeyboardFocus();   // tombol arah menggerakkan not
-            from = ev.getPosition(); drawing = -1; hit = -1; right = ev.mods.isPopupMenu();
+            from = ev.getPosition(); drawing = -1; hit = -1; right = ev.mods.isPopupMenu(); shifted = false; moving.clear();
             auto& v = o.sec().notes;
             for (int i = (int) v.size(); --i >= 0;) if (v[i].track == o.track && rect(v[i]).contains(from)) { hit = i; break; }
-            if (right || !o.drawMode) return;
+            if (right) return;
+            if (!o.drawMode) {
+                if (hit >= 0 && !v[hit].sel && !(ev.mods.isCommandDown() || ev.mods.isShiftDown())) { o.clearSel(); v[hit].sel = true; repaint(); }
+                return;
+            }
             if (hit >= 0) { v.erase(v.begin() + hit); repaint(); return; }
             o.clearSel();
             v.push_back({ o.track, jlimit(0, 127, 127 - from.y / rowH), std::floor(from.x / o.ppb / o.snapLen()) * o.snapLen(), o.snapLen(), true, o.newVel });
@@ -636,14 +639,31 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         }
         void mouseDrag(const MouseEvent& ev) override {
             if (drawing >= 0 && !right) { auto& n = o.sec().notes[drawing]; const double q = o.snapLen(); n.len = jmax(q, std::ceil((ev.x / o.ppb - n.start) / q) * q); }
+            else if (!right && !o.drawMode && hit >= 0) { if (ev.mouseWasDraggedSinceMouseDown()) drag(ev); }
             else if ((right || !o.drawMode) && ev.mouseWasDraggedSinceMouseDown()) {   // blok not
                 band = Rectangle<int>(from, ev.getPosition()).expanded(1);
                 for (auto& n : o.sec().notes) n.sel = n.track == o.track && band.intersects(rect(n));
             }
             repaint();
         }
+        void drag(const MouseEvent& ev) {   // geser semua not yang diblok
+            auto& v = o.sec().notes;
+            if (moving.empty()) {
+                v[hit].sel = true;
+                for (int i = 0; i < (int) v.size(); ++i) if (v[i].sel) moving.push_back({ i, v[i] });
+            }
+            double first = 1.0e9; int low = 127, high = 0;
+            for (auto& m : moving) { first = jmin(first, m.second.start); low = jmin(low, m.second.key); high = jmax(high, m.second.key); }
+            const double q = o.snapLen(), dx = jmax(-first, std::round((ev.x - from.x) / o.ppb / q) * q);
+            const int dy = jlimit(-low, 127 - high, from.y / rowH - (int) std::floor(ev.y / (double) rowH));
+            const int before = v[hit].key;
+            const int newKey = jlimit(0, 127, moving.front().second.key + dy); const double newStart = moving.front().second.start + dx;
+            if (!shifted && (newKey != moving.front().second.key || newStart != moving.front().second.start)) { o.silence(); shifted = true; }
+            for (auto& m : moving) if (m.first < (int) v.size()) { v[m.first].start = m.second.start + dx; v[m.first].key = m.second.key + dy; }
+            if (v[hit].key != before && !o.playing) o.blip(v[hit].key, v[hit].vel);
+        }
         void mouseUp(const MouseEvent& ev) override {
-            band = {}; drawing = -1;
+            band = {}; drawing = -1; moving.clear();
             if (!ev.mouseWasDraggedSinceMouseDown()) {
                 auto& v = o.sec().notes;
                 if (right) {
@@ -651,8 +671,9 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
                     o.editMenu(from.x / o.ppb);
                 } else if (!o.drawMode) {
                     const bool add = ev.mods.isCommandDown() || ev.mods.isShiftDown();
+                    const bool on = hit >= 0 && (add ? !v[hit].sel : true);
                     if (!add) o.clearSel();
-                    if (hit >= 0) v[hit].sel = add ? !v[hit].sel : true;
+                    if (hit >= 0) v[hit].sel = on; else if (!add) o.seek(from.x / o.ppb);   // klik kosong: pilih bar awal play
                 }
             }
             repaint();
@@ -697,7 +718,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     }
     std::vector<CNote> pads[4]; TextButton back { "KEMBALI" };
     Slider gridScroll { Slider::LinearHorizontal, Slider::NoTextBox };
-    std::function<void()> onBack; File current; String lastXml;
+    std::function<void()> onBack; File current, saveDir; String lastXml;
     CSection secs[numSec]; std::vector<CNote> clip;
     int cur = 0, track = 0, tracks = 8, lastClick = -1, newVel = 100; std::map<int, int> recVel; double ppb = 100, pos = 0, lastMs = 0; bool drawMode = true, playing = false;
     Label title; Slider tempo { Slider::IncDecButtons, Slider::TextBoxLeft }, zoom { Slider::LinearHorizontal, Slider::NoTextBox }, keyScroll { Slider::LinearVertical, Slider::NoTextBox };
@@ -708,6 +729,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     struct RollView : Viewport { std::function<void()> moved; void visibleAreaChanged(const Rectangle<int>&) override { if (moved) moved(); } };
     struct Ruler : Component {
         StyleCreator& o; Ruler(StyleCreator& s) : o(s) {}
+        void mouseDown(const MouseEvent& ev) override { o.grabKeyboardFocus(); o.seek((ev.x + o.view.getViewPositionX()) / o.ppb); }
         void paint(Graphics& g) override {
             g.fillAll(Colour(0xff111111)); g.setFont(FontOptions(13.0f));
             const double bar = o.barLen() * o.ppb; const int x0 = o.view.getViewPositionX();
@@ -716,6 +738,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
                 g.setColour(b * o.barLen() < o.length() ? Colours::white : Colours::grey);
                 g.fillRect(x, 0, 1, getHeight()); g.drawText(String(b + 1), x + 4, 0, 40, getHeight(), Justification::left);
             }
+            g.setColour(Colours::red); g.fillRect((int) (o.pos * o.ppb) - x0 - 3, 0, 8, getHeight() / 2);
         }
     };
     Grid grid { *this }; RollView view; Ruler ruler { *this }; Viewport mixView; Component mixer; OwnedArray<CStrip> strips;
@@ -783,7 +806,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         for (int n = 0; n < 12; ++n) root.addItem(MidiMessage::getMidiNoteName(n, true, false, 4), n + 1);
         root.setSelectedId(1); root.setBounds(730, 8, 110, 36);
         save.setBounds(850, 8, 110, 36); addAndMakeVisible(toFolder); toFolder.setBounds(964, 8, 46, 36); open.setBounds(1018, 8, 110, 36);
-        toFolder.onClick = [this] { showFolder(); }; save.onClick = [this] { saveStyle(); }; open.onClick = [this] { openStyle(); };
+        toFolder.onClick = [this] { folderMenu(); }; save.onClick = [this] { saveStyle(); }; open.onClick = [this] { openStyle(); };
         preview.setBounds(1710, 4, 180, 98); picture.setBounds(preview.getBounds()); picture.setInterceptsMouseClicks(false, false);
         preview.onClick = [this] {
             PopupMenu m; m.addItem("Add picture...", [this] {
@@ -826,7 +849,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
             grid.repaint(); };
         // tombol arah hanya untuk not: slider dan viewport tidak boleh mengambil fokus keyboard
         setWantsKeyboardFocus(true);
-        for (auto* c : std::initializer_list<Component*> { &view, &view.getVerticalScrollBar(), &view.getHorizontalScrollBar(), &mixView, &mixView.getHorizontalScrollBar(), &tempo, &zoom, &keyScroll, &gridScroll, &velBox })
+        for (auto* c : std::initializer_list<Component*> { &view, &view.getVerticalScrollBar(), &view.getHorizontalScrollBar(), &mixView, &mixView.getHorizontalScrollBar(), &tempo, &zoom, &keyScroll, &gridScroll, &velBox, &meter, &root, &snap })
             c->setWantsKeyboardFocus(false);
         kb.addListener(this);
         setDraw(true); select(0);
@@ -954,15 +977,52 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         if (end > length()) sec().bars = std::ceil(end / barLen() - 0.01);
         fit();
     }
+    void deleteSel() {
+        auto& v = sec().notes;
+        grid.drawing = grid.hit = -1; grid.moving.clear();
+        v.erase(std::remove_if(v.begin(), v.end(), [](const CNote& n) { return n.sel; }), v.end()); silence(); grid.repaint();
+    }
+    void seek(double beat) {   // loncat ke awal bar yang diklik
+        const int bars = jmax(1, (int) std::ceil(length() / barLen() - 0.001));
+        const double p = jlimit(0, bars - 1, (int) (beat / barLen())) * barLen();
+        if (playing) { silence(); recording.clear(); advance(p - 0.001, p + 0.0001); e.head.ppq = p; }
+        pos = p; grid.repaint(); ruler.repaint();
+    }
     void clearSel() { for (auto& s : secs) for (auto& n : s.notes) n.sel = false; }
     void syncVel() {   // panel menampilkan velocity not yang diblok
         int v = newVel;
         for (auto& n : sec().notes) if (n.sel) { v = n.vel; break; }
         velBox.setValue(v, dontSendNotification);
     }
-    void showFolder() {
-        if (current.existsAsFile()) { current.revealToUser(); return; }
-        const auto dir = docs().getChildFile("V Arranger/Style"); dir.createDirectory(); dir.revealToUser();
+    static File styleRoot() { return docs().getChildFile("V Arranger/Style"); }
+    File targetDir() const { return saveDir == File() ? styleRoot() : saveDir; }
+    static Array<File> foldersIn(const File& d) { auto a = d.findChildFiles(File::findDirectories, false); a.sort(); return a; }
+    void placeIn(const File& dir) {   // simpan style ke folder terpilih
+        if (!dir.createDirectory()) return;
+        if (current.existsAsFile() && current.getParentDirectory() != dir) {
+            const auto to = dir.getChildFile(current.getFileName()).getNonexistentSibling();
+            if (current.moveFileTo(to)) current = to; else current = File();
+        }
+        saveDir = dir; saveStyle();
+    }
+    void folderMenu() {
+        styleRoot().createDirectory();
+        PopupMenu m; const File now = targetDir();
+        m.addSectionHeader("Simpan style ke folder:");
+        m.addItem("Style (utama)", true, now == styleRoot(), [this] { placeIn(styleRoot()); });
+        for (const auto& cat : foldersIn(styleRoot())) {
+            PopupMenu sub;
+            sub.addItem("Langsung di " + cat.getFileName(), true, now == cat, [this, cat] { placeIn(cat); });
+            for (const auto& d : foldersIn(cat)) sub.addItem(d.getFileName(), true, now == d, [this, d] { placeIn(d); });
+            m.addSubMenu(cat.getFileName(), sub, true, nullptr, now == cat || now.isAChildOf(cat));
+        }
+        m.addItem("Folder lain...", [this] {
+            chooser = std::make_unique<FileChooser>("Pilih folder tujuan", targetDir());
+            chooser->launchAsync(FileBrowserComponent::openMode | FileBrowserComponent::canSelectDirectories, [this](const FileChooser& c) {
+                if (c.getResult().isDirectory()) placeIn(c.getResult()); }); });
+        m.addSeparator();
+        m.addItem("Buka folder di Explorer", [this] { if (current.existsAsFile()) current.revealToUser(); else { targetDir().createDirectory(); targetDir().revealToUser(); } });
+        m.showMenuAsync(PopupMenu::Options().withTargetComponent(toFolder));
     }
     void editMenu(double at) {   // klik kanan
         PopupMenu m, up, down, semi, trans; const double to = std::floor(at / snapLen()) * snapLen();
@@ -974,7 +1034,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
             clearSel();
             for (auto n : clip) { n.start += to - first; n.track = track; n.sel = true; sec().notes.push_back(n); }
             grid.repaint(); });
-        m.addItem("Delete", any, false, [this] { auto& v = sec().notes; v.erase(std::remove_if(v.begin(), v.end(), [](const CNote& n) { return n.sel; }), v.end()); silence(); grid.repaint(); });
+        m.addItem("Delete", any, false, [this] { deleteSel(); });
         for (int v = 1; v <= 12; ++v) { up.addItem(String(v), [this, v] { transpose(v); }); down.addItem(String(v), [this, v] { transpose(-v); }); }
         semi.addSubMenu("Up", up); semi.addSubMenu("Down", down); trans.addSubMenu("Semitone", semi);
         m.addSeparator(); m.addSubMenu("Transpose", trans);
@@ -982,6 +1042,8 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     }
     bool keyPressed(const KeyPress& k) override {   // tombol arah: geser not yang diblok
         const int c = k.getKeyCode();
+        if (c == KeyPress::spaceKey) { if (playing) stopPlay(); else tool[4].onClick(); return true; }
+        if (c == KeyPress::backspaceKey || c == KeyPress::deleteKey) { deleteSel(); return true; }
         const int dx = c == KeyPress::leftKey ? -1 : c == KeyPress::rightKey ? 1 : 0;
         int dy = c == KeyPress::upKey ? 1 : c == KeyPress::downKey ? -1 : 0;
         if (dx == 0 && dy == 0) return false;
@@ -1004,7 +1066,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         grid.repaint();
     }
     void silence() { kb.allNotesOff(2); for (int t = 0; t <= maxTracks; ++t) e.cOff(t); }
-    void stopPlay() { stopTimer(); if (!playing) pos = 0; playing = false; recording.clear(); silence(); grid.repaint(); }
+    void stopPlay() { stopTimer(); if (!playing) pos = 0; playing = false; recording.clear(); silence(); grid.repaint(); ruler.repaint(); }
     void advance(double from, double to) {
         for (auto& n : sec().notes) {
             if (n.start + n.len > from && n.start + n.len <= to) { e.cNote(n.track, n.key, 0); if (n.track == track) kb.noteOff(2, n.key, 0.0f); }
@@ -1017,7 +1079,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         const double ms = Time::getMillisecondCounterHiRes(), next = pos + (ms - lastMs) * tempo.getValue() / 60000.0; lastMs = ms;
         advance(pos, jmin(next, length())); pos = next;
         if (pos >= length()) { silence(); pos = 0; advance(-0.001, 0.0001); }   // loop
-        grid.repaint();
+        grid.repaint(); ruler.repaint();
     }
     void handleNoteOn(MidiKeyboardState*, int ch, int key, float vel) override {
         if (ch == 2) return;   // hanya tampilan saat playback
@@ -1052,7 +1114,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     bool autoSave() {
         const auto x = makeXml(); const auto text = x->toString();
         if (text == lastXml) return true;
-        const auto dir = docs().getChildFile("V Arranger/Style"); dir.createDirectory();
+        const auto dir = targetDir(); dir.createDirectory();
         const auto name = File::createLegalFileName(title.getText());
         if (current == File() || !current.getFileName().startsWith(name)) current = dir.getChildFile(name + ".vstyle").getNonexistentSibling();
         if (!x->writeTo(current)) return false;
@@ -1063,11 +1125,13 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         AlertWindow::showMessageBoxAsync(MessageBoxIconType::InfoIcon, "Simpan", ok ? "Tersimpan: " + current.getFullPathName() : String("Gagal menyimpan"));
     }
     void openStyle() {
-        chooser = std::make_unique<FileChooser>("Buka style", docs().getChildFile("V Arranger/Style"), "*.vstyle");
-        chooser->launchAsync(FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles, [this](const FileChooser& c) {
-            const auto x = parseXML(c.getResult());
+        chooser = std::make_unique<FileChooser>("Buka style", targetDir(), "*.vstyle");
+        chooser->launchAsync(FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles, [this](const FileChooser& c) { loadStyle(c.getResult()); });
+    }
+    void loadStyle(const File& file) {
+            const auto x = parseXML(file);
             if (!x || !x->hasTagName("STYLE")) return;
-            stopPlay(); grabAll(); autoSave(); for (auto& v : vstState) v.clear(); for (auto& p : pads) p.clear(); title.setText(c.getResult().getFileNameWithoutExtension(), dontSendNotification);
+            stopPlay(); grabAll(); autoSave(); for (auto& v : vstState) v.clear(); for (auto& p : pads) p.clear(); title.setText(file.getFileNameWithoutExtension(), dontSendNotification);
             tempo.setValue(x->getDoubleAttribute("tempo", 110)); meter.setSelectedId(x->getIntAttribute("meter", 3)); root.setSelectedId(x->getIntAttribute("root", 1));
             setPicture(File::isAbsolutePath(x->getStringAttribute("picture")) ? File(x->getStringAttribute("picture")) : File());
             while (tracks < jmin((int) maxTracks, x->getIntAttribute("tracks", 8))) { addStrip(tracks); ++tracks; }
@@ -1091,7 +1155,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
                     for (auto* n : el->getChildIterator()) d.notes.push_back({ jlimit(0, tracks - 1, n->getIntAttribute("t")), jlimit(0, 127, n->getIntAttribute("k")), n->getDoubleAttribute("s"), n->getDoubleAttribute("l"), false, jlimit(1, 127, n->getIntAttribute("v", 100)) });
                 }
             }
-            layoutMixer(); fit(); current = c.getResult(); lastXml = makeXml()->toString(); });
+            layoutMixer(); fit(); current = file; saveDir = current.getParentDirectory(); lastXml = makeXml()->toString();
     }
 };
 
@@ -1116,7 +1180,9 @@ struct Canvas : Component, private Timer {
             auto* b = add(new StyleButton(String()), { 214 + (i % 2) * 127, 83 + (i / 2) * 35, 125, 33 });
             styleB[i] = b;
             b->onClick = [this, i] { pickStyle(i); };
-            b->edit = [this, i] { pickStyle(i); show(true); };
+            b->edit = [this, i] {
+                const File f = styleFiles[i]; if (!f.existsAsFile()) return;
+                pickStyle(i); show(true); if (f.hasFileExtension("vstyle")) maker->loadStyle(f); };
         }
         for (int i = 0; i < 3; ++i) faders[i] = fader({ 1566 + i * 111, 196, 104, 116 }, i == 0 ? 3 : i == 1 ? 0 : 4, 0);
         const char* parts3[] = { "LEFT", "RH 1", "RH 2" };
@@ -1333,7 +1399,7 @@ private:
     static constexpr int numFolders = 6, maxSubs = 8;
     TextButton *folderB[numFolders] {}, *subB[maxSubs] {}, *styleB[16] {}, *eqBtn = nullptr;
     PopPanel eqPanel; OwnedArray<Slider> popEq;
-    int cat = 0, sub = 0; File styleDir;
+    int cat = 0, sub = 0; File styleDir, styleSel, styleFiles[16];
     int pcMap[numActions] {}, midiMap[numActions] {}, waiting = -1; bool learnMidi = false;
     std::unique_ptr<LearnBox> learnBox; OwnedArray<TextButton> learnButtons;
     Label* bankTitle = nullptr; int bankSet = 0, listPart = -1;
@@ -1529,22 +1595,27 @@ private:
             subB[i]->setToggleState(i == sub, dontSendNotification);
         }
         const auto dir = currentDir();
-        StringArray names { "8 Beat", "16 Beat", "Ballad", "Pop Rock", "Dance Pop", "Soft Pop", "Funky Pop", "Disco",
-            "8 Beat II", "16 Beat II", "Ballad II", "Pop Rock II", "Dance Pop II", "Soft Pop II", "Funky Pop II", "Disco II" };
-        int slot = 15;   // style buatan sendiri menempati slot kosong dari bawah
-        for (auto& f : dir.findChildFiles(File::findFiles, false, "*.pcstyle")) {
-            const auto name = f.getFileNameWithoutExtension();
-            if (names.contains(name)) continue;
-            while (slot >= 0 && dir.getChildFile(names[slot] + ".pcstyle").existsAsFile()) --slot;
-            if (slot >= 0) names.set(slot--, name);
-        }
+        // style di folder ini, lalu yang disimpan di folder induk / folder Style utama
+        Array<File> found; Array<File> dirs { dir };
+        dirs.addIfNotAlreadyThere(folderDir(cat)); dirs.addIfNotAlreadyThere(home().getChildFile("Style"));
+        for (auto& d : dirs) { auto a = d.findChildFiles(File::findFiles, false, "*.vstyle;*.pcstyle"); a.sort(); found.addArray(a); }
         for (int i = 0; i < 16; ++i) {
-            styleB[i]->setButtonText(names[i]);
-            styleB[i]->setToggleState(dir == styleDir && names[i] == styleName, dontSendNotification);
+            styleFiles[i] = i < found.size() ? found[i] : File();
+            styleB[i]->setButtonText(styleFiles[i].getFileNameWithoutExtension());
+            styleB[i]->setEnabled(styleFiles[i] != File());
+            styleB[i]->setToggleState(styleFiles[i] != File() && styleFiles[i] == styleSel, dontSendNotification);
         }
     }
     void pickStyle(int i) {
-        styleDir = currentDir(); useStyle(styleB[i]->getButtonText()); hue = i / 16.0f; refreshStyles();
+        const File f = styleFiles[i]; if (!f.existsAsFile()) return;
+        styleSel = f; styleDir = f.getParentDirectory(); hue = i / 16.0f;
+        if (f.hasFileExtension("pcstyle")) useStyle(f.getFileNameWithoutExtension());
+        else {   // style dari Style Creator
+            styleName.clear(); for (auto& v : e.drum) for (auto& r : v) for (auto& b : r) b = false; shown = -1;
+            if (const auto x = parseXML(f)) e.tempo = x->getIntAttribute("tempo", 110);
+            message = "Style: " + f.getFileNameWithoutExtension() + " (klik kanan untuk membuka)";
+        }
+        refreshStyles();
     }
     void closePops() {
         eqPanel.setVisible(false);
