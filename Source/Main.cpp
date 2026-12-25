@@ -65,7 +65,7 @@ public:
     }
     void setFx(int t, bool rev, bool dly) {
         const ScopedLock l(lock); auto& f = fx[t];
-        if ((rev || dly) && !f.t && font) { f.t = tsf_copy(font); if (f.t) tsf_set_output(f.t, TSF_STEREO_UNWEAVED, (int) rate, -6.0f); }
+        if ((rev || dly) && !f.t && font) { f.t = tsf_copy(font); if (f.t) tsf_set_max_voices(f.t, 256); if (f.t) tsf_set_output(f.t, TSF_STEREO_UNWEAVED, (int) rate, -6.0f); }
         if (rev && !f.rev) { f.rv.setSampleRate(rate); f.rv.reset(); }
         if (dly && !f.dly) { for (auto& d : f.d) d.assign((size_t) (rate * 0.375), 0.0f); f.p = 0; }
         f.rev = rev; f.dly = dly;
@@ -601,6 +601,27 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     struct Ticker : Timer { std::function<void()> f; void timerCallback() override { f(); } } autosave;
     VST3PluginFormat vst3; StringArray vstPaths; std::unique_ptr<AudioPluginInstance> tp[maxTracks];
     bool rev[maxTracks] {}, dly[maxTracks] {};
+    std::unique_ptr<PluginWindow> win[maxTracks]; std::atomic<int> winWire[2] { {0}, {1} }; int tried[maxTracks] {};
+    void dropVst(int i) { win[i].reset(); e.cOff(i); e.setTrackVst(i, nullptr); tp[i].reset(); tried[i] = 0; }
+    String vstState[maxTracks]; bool wasOpen[maxTracks] {}; int ticks = 0;
+    void grab(int i) {
+        if (!tp[i]) return;
+        MemoryBlock m; tp[i]->getStateInformation(m); vstState[i] = m.toBase64Encoding();
+    }
+    void grabAll() { for (int i = 0; i < maxTracks; ++i) grab(i); }
+    void watchVst() {   // ambil pengaturan tiap 5 detik selama jendela VST terbuka, dan saat ditutup
+        ++ticks;
+        for (int i = 0; i < maxTracks; ++i) {
+            const bool open = win[i] && win[i]->isVisible();
+            if ((open && ticks % 5 == 0) || (!open && wasOpen[i])) grab(i);
+            wasOpen[i] = open;
+        }
+    }
+    void showVst(int i) {
+        if (!tp[i]) return;
+        if (!win[i]) { win[i] = std::make_unique<PluginWindow>(*tp[i], winWire); win[i]->save.setVisible(false); }
+        win[i]->setVisible(true); win[i]->toFront(true);
+    }
     std::vector<CNote> pads[4]; TextButton padB[4], back { "KEMBALI" };
     Slider gridScroll { Slider::LinearHorizontal, Slider::NoTextBox };
     std::function<void()> onBack; File current; String lastXml;
@@ -654,7 +675,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         addAndMakeVisible(gridScroll); gridScroll.setBounds(246, 624, 1644, 22); gridScroll.setRange(0.0, 1.0);
         gridScroll.onValueChange = [this] { view.setViewPosition((int) (gridScroll.getValue() * jmax(0, grid.getWidth() - view.getMaximumVisibleWidth())), view.getViewPositionY()); };
         for (int i = 0; i < 4; ++i) {
-            addAndMakeVisible(padB[i]); padB[i].setBounds(346 + i * 386, 658, 370, 56); padB[i].setTriggeredOnMouseDown(true);
+            addAndMakeVisible(padB[i]); padB[i].setBounds(10 + i * 92, 58, 88, 30); padB[i].setTriggeredOnMouseDown(true);
             padB[i].onClick = [this, i] { if (ModifierKeys::currentModifiers.isPopupMenu()) padMenu(i); else playPad(i); };
         }
         padLabels();
@@ -664,27 +685,25 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         for (int i = 0; i < tracks; ++i) { addStrip(i); strips[i]->name.setText(names[i], dontSendNotification); }
         layoutMixer();
         piano.setAvailableRange(0, 127); piano.setKeyWidth(52.0f); piano.setScrollButtonWidth(16); piano.setBounds(10, 726, 1880, 116);
-        piano.setWantsKeyboardFocus(false);
+        piano.setWantsKeyboardFocus(false); piano.setColour(MidiKeyboardComponent::keyDownOverlayColourId, Colour(0xff8fd8ff));
         keyScroll.setRange(0, 96, 1); keyScroll.setValue(36); keyScroll.setBounds(10, 846, 1880, 20);
         keyScroll.onValueChange = [this] { const int k = (int) keyScroll.getValue(); piano.setLowestVisibleKey(k); }; piano.setLowestVisibleKey(36);
         kb.addListener(this);
         setDraw(true); select(0);
         view.setViewPosition(0, (127 - 72) * rowH);
         lastXml = makeXml()->toString();
-        autosave.f = [this] { autoSave(); }; autosave.startTimer(1000);
+        autosave.f = [this] { watchVst(); autoSave(); }; autosave.startTimer(1000);
     }
     ~StyleCreator() override {
-        autosave.stopTimer(); autoSave(); kb.removeListener(this);
+        autosave.stopTimer(); grabAll(); autoSave(); kb.removeListener(this); for (auto& w : win) w.reset();
         for (int i = 0; i < maxTracks; ++i) e.setTrackVst(i, nullptr);
     }
     void paint(Graphics& g) override { g.fillAll(Colour(0xff333849)); g.setColour(Colours::white); g.drawText("ZOOM", 1486, 62, 60, 30, Justification::left);
-        g.setColour(Colour(0xff222222)); g.fillRoundedRectangle(246.0f, 650.0f, 1644.0f, 72.0f, 6.0f);
-        g.setColour(Colours::white); g.setFont(FontOptions(18.0f)); g.drawText("PANEL PAD", 252, 650, 92, 72, Justification::centred);
         g.setColour(Colour(0xff111111)); g.fillRect(246, 650, 1644, 72);
         g.setColour(Colours::white); g.drawRect(246, 650, 1644, 72, 1); g.drawText("PAD", 260, 650, 70, 72, Justification::centredLeft); }
     void visibilityChanged() override {
         if (isVisible()) { for (int i = 0; i < tracks; ++i) setup(i); e.creatorTrack = track; }
-        else { stopPlay(); autoSave(); e.creatorTrack = -1; }
+        else { stopPlay(); grabAll(); autoSave(); e.creatorTrack = -1; for (auto& w : win) if (w) w->setVisible(false); }
     }
     void addStrip(int i) {
         auto* s = strips.add(new CStrip()); mixer.addAndMakeVisible(s);
@@ -694,7 +713,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         const auto p = e.presets();
         for (int k = 0; k < p.size(); ++k) s->inst.addItem(p[k], k + 1);
         for (int k = 0; k < vstPaths.size(); ++k) s->inst.addItem("VST: " + File(vstPaths[k]).getFileNameWithoutExtension(), 1000 + k);
-        s->inst.setTextWhenNothingSelected("Instrument"); s->inst.onChange = [this, i] { e.setTrackVst(i, nullptr); tp[i].reset(); setup(i); pick(i); };
+        s->inst.setTextWhenNothingSelected("Instrument"); s->inst.onChange = [this, i] { dropVst(i); vstState[i].clear(); setup(i); pick(i); };
         s->cta.addItem("Bypass", 1); s->cta.addItem("Inherit Chord", 2); s->cta.setSelectedId(i == 0 || i == 7 ? 1 : 2);
         s->efx.onClick = [this, i] { efxMenu(i); };
         s->vol.setRange(-26, 12, 1); s->vol.setValue(0); s->vol.onValueChange = [this, i] { setup(i); };
@@ -714,6 +733,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         PopupMenu m;
         m.addItem("Reverb", true, rev[i], [this, i] { rev[i] = !rev[i]; applyFx(i); });
         m.addItem("Delay", true, dly[i], [this, i] { dly[i] = !dly[i]; applyFx(i); });
+        m.addItem("Tampilkan VST", tp[i] != nullptr, false, [this, i] { showVst(i); });
         m.showMenuAsync(PopupMenu::Options().withTargetComponent(strips[i]->efx));
     }
     void applyFx(int i) {
@@ -722,12 +742,14 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     }
     void loadTrackVst(int i) {
         const int k = strips[i]->inst.getSelectedId() - 1000;
-        e.cOff(i); e.setTrackVst(i, nullptr); tp[i].reset();
+        dropVst(i); tried[i] = k + 1000;
         if (!isPositiveAndBelow(k, vstPaths.size())) return;
         OwnedArray<PluginDescription> found; vst3.findAllTypesForFile(found, vstPaths[k]);
         AudioPluginFormatManager fm; fm.addFormat(new VST3PluginFormat()); String error = "bukan VST3 instrumen";
         for (auto* d : found) if (d->isInstrument) { tp[i] = fm.createPluginInstance(*d, 44100, e.block, error); break; }
-        if (tp[i]) e.setTrackVst(i, tp[i].get());
+        if (tp[i]) {
+            MemoryBlock m; if (vstState[i].isNotEmpty() && m.fromBase64Encoding(vstState[i])) tp[i]->setStateInformation(m.getData(), (int) m.getSize());
+            e.setTrackVst(i, tp[i].get()); grab(i); showVst(i); }
         else AlertWindow::showMessageBoxAsync(MessageBoxIconType::WarningIcon, "VST", "Gagal memuat: " + error);
     }
     void padLabels() {
@@ -755,7 +777,13 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
             Timer::callAfterDelay((int) ((n.start + n.len) * beat), [safe, n] { if (safe) safe->e.cNote(n.track, n.key, 0); });
         }
     }
-    void setup(int i) { if (strips[i]->inst.getSelectedId() >= 1000 && !tp[i]) loadTrackVst(i); else if (strips[i]->inst.getSelectedId() < 1000 && tp[i]) loadTrackVst(i); e.cSetup(i, strips[i]->inst.getSelectedItemIndex(), (float) strips[i]->vol.getValue(), i == 0 || i == 7); }
+    void setup(int i) {
+        const int id = strips[i]->inst.getSelectedId();
+        if (id >= 1000 && id != tried[i]) {   // dimuat setelah menu tertutup, sekali saja
+            tried[i] = id; Component::SafePointer<StyleCreator> safe(this);
+            MessageManager::callAsync([safe, i] { if (safe) safe->loadTrackVst(i); });
+        } else if (id < 1000 && tp[i]) dropVst(i);
+        e.cSetup(i, strips[i]->inst.getSelectedItemIndex(), (float) strips[i]->vol.getValue(), i == 0 || i == 7); }
     bool audible(int t) { bool any = false; for (auto* s : strips) any = any || s->solo.getToggleState(); return !strips[t]->mute.getToggleState() && (!any || strips[t]->solo.getToggleState()); }
     void blip(int key) {
         const int t = track; e.cNote(t, key, 0.8f);
@@ -808,12 +836,12 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         for (auto& n : sec().notes) if (any ? n.sel : n.track == track) n.key = jlimit(0, 127, n.key + by);
         grid.repaint();
     }
-    void silence() { for (int t = 0; t <= maxTracks; ++t) e.cOff(t); }
+    void silence() { kb.allNotesOff(2); for (int t = 0; t <= maxTracks; ++t) e.cOff(t); }
     void stopPlay() { stopTimer(); if (!playing) pos = 0; playing = false; recording.clear(); silence(); grid.repaint(); }
     void advance(double from, double to) {
         for (auto& n : sec().notes) {
-            if (n.start + n.len > from && n.start + n.len <= to) e.cNote(n.track, n.key, 0);
-            if (n.start > from && n.start <= to && n.start < length() && audible(n.track)) e.cNote(n.track, n.key, 0.8f);
+            if (n.start + n.len > from && n.start + n.len <= to) { e.cNote(n.track, n.key, 0); if (n.track == track) kb.noteOff(2, n.key, 0.0f); }
+            if (n.start > from && n.start <= to && n.start < length() && audible(n.track)) { e.cNote(n.track, n.key, 0.8f); if (n.track == track) kb.noteOn(2, n.key, 0.8f); }
         }
         if (tool[2].getToggleState() && std::floor(to) > std::floor(from))
             e.cNote(maxTracks, std::fmod(std::floor(to), barLen()) < 0.01 ? 76 : 77, 0.9f);
@@ -824,11 +852,13 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         if (pos >= length()) { silence(); pos = 0; advance(-0.001, 0.0001); }   // loop
         grid.repaint();
     }
-    void handleNoteOn(MidiKeyboardState*, int, int key, float vel) override {
+    void handleNoteOn(MidiKeyboardState*, int ch, int key, float vel) override {
+        if (ch == 2) return;   // hanya tampilan saat playback
         e.cNote(track, key, vel);
         if (playing && tool[3].getToggleState()) recording[key] = pos;
     }
-    void handleNoteOff(MidiKeyboardState*, int, int key, float) override {
+    void handleNoteOff(MidiKeyboardState*, int ch, int key, float) override {
+        if (ch == 2) return;
         e.cNote(track, key, 0);
         const auto it = recording.find(key);
         if (it == recording.end()) return;
@@ -844,7 +874,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         for (auto* s : strips) { auto* t = x.createNewChildElement("TRACK"); t->setAttribute("name", s->name.getText()); t->setAttribute("inst", s->inst.getSelectedId()); t->setAttribute("cta", s->cta.getSelectedId()); t->setAttribute("vol", s->vol.getValue());
             const int i = strips.indexOf(s), k = s->inst.getSelectedId() - 1000;
             t->setAttribute("rev", rev[i]); t->setAttribute("dly", dly[i]);
-            if (isPositiveAndBelow(k, vstPaths.size())) t->setAttribute("vst", vstPaths[k]); }
+            if (isPositiveAndBelow(k, vstPaths.size())) { t->setAttribute("vst", vstPaths[k]); t->setAttribute("state", vstState[i]); } }
         for (int p = 0; p < 4; ++p) for (auto& n : pads[p]) { auto* k = x.createNewChildElement("PAD"); k->setAttribute("p", p); k->setAttribute("t", n.track); k->setAttribute("k", n.key); k->setAttribute("s", n.start); k->setAttribute("l", n.len); }
         for (int i = 0; i < numSec; ++i) {
             auto* c = x.createNewChildElement("SECTION"); c->setAttribute("bars", secs[i].bars); c->setAttribute("plus", secs[i].midiPlus); c->setAttribute("dest", secs[i].dest);
@@ -862,7 +892,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         lastXml = text; return true;
     }
     void saveStyle() {
-        lastXml.clear(); const bool ok = autoSave();
+        grabAll(); lastXml.clear(); const bool ok = autoSave();
         AlertWindow::showMessageBoxAsync(MessageBoxIconType::InfoIcon, "Simpan", ok ? "Tersimpan: " + current.getFullPathName() : String("Gagal menyimpan"));
     }
     void openStyle() {
@@ -870,7 +900,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         chooser->launchAsync(FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles, [this](const FileChooser& c) {
             const auto x = parseXML(c.getResult());
             if (!x || !x->hasTagName("STYLE")) return;
-            stopPlay(); autoSave(); for (auto& p : pads) p.clear(); title.setText(c.getResult().getFileNameWithoutExtension(), dontSendNotification);
+            stopPlay(); grabAll(); autoSave(); for (auto& v : vstState) v.clear(); for (auto& p : pads) p.clear(); title.setText(c.getResult().getFileNameWithoutExtension(), dontSendNotification);
             tempo.setValue(x->getDoubleAttribute("tempo", 110)); meter.setSelectedId(x->getIntAttribute("meter", 3)); root.setSelectedId(x->getIntAttribute("root", 1));
             setPicture(File::isAbsolutePath(x->getStringAttribute("picture")) ? File(x->getStringAttribute("picture")) : File());
             while (tracks < jmin((int) maxTracks, x->getIntAttribute("tracks", 8))) { addStrip(tracks); ++tracks; }
@@ -881,7 +911,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
                     s->cta.setSelectedId(el->getIntAttribute("cta", 1)); s->vol.setValue(el->getDoubleAttribute("vol"));
                     const int k = vstPaths.indexOf(el->getStringAttribute("vst"));
                     if (k >= 0) s->inst.setSelectedId(1000 + k, dontSendNotification);
-                    e.setTrackVst(t, nullptr); tp[t].reset();
+                    dropVst(t); vstState[t] = el->getStringAttribute("state");
                     rev[t] = el->getBoolAttribute("rev"); dly[t] = el->getBoolAttribute("dly"); applyFx(t++);
                 } else if (el->hasTagName("PAD")) {
                     const int p = el->getIntAttribute("p");
