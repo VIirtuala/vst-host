@@ -119,8 +119,10 @@ public:
             tmidi[t].addEvent(MidiMessage::allNotesOff(1), 0);
         }
         tsounding[t].reset();
+        if (t < 16 && tvst[t]) tmidi[t].addEvent(MidiMessage::pitchWheel(1, 8192), 0);
         auto* f = trackSynth(t);
-        if (f) tsf_channel_note_off_all(f, 10 + t);
+        if (f) { tsf_channel_midi_control(f, 10 + t, 64, 0); tsf_channel_note_off_all(f, 10 + t); }
+        if (t < 16) { bend[t] = 8192; mod[t] = 0; if (f) tsf_channel_set_pitchwheel(f, 10 + t, 8192); }
     }
     void power(int p, bool b) {
         const int ch[] = { 3, 0, 4 };
@@ -150,7 +152,7 @@ public:
         tsf_channel_set_presetindex(synth(ch), ch, index);
         tsf_channel_set_volume(synth(ch), ch, vol[ch]);
     }
-    Engine() { for (int p = 0; p < 3; ++p) { exprCC[p] = -1; exprVal[p] = 100; wire[p][0] = 0; wire[p][1] = 1; on[p] = p == 1; learning[p] = false; } resetPattern(); std::fill(sent, sent + 128, -1); }
+    Engine() { for (int p = 0; p < 3; ++p) { exprCC[p] = -1; exprVal[p] = 100; wire[p][0] = 0; wire[p][1] = 1; on[p] = p == 1; learning[p] = false; } std::fill(bend, bend + 18, 8192); resetPattern(); std::fill(sent, sent + 128, -1); }
     void setVolume(int ch, float db) {
         const ScopedLock l(lock);
         vol[ch] = db <= -26.0f ? 0.0f : Decibels::decibelsToGain(db);
@@ -162,6 +164,8 @@ public:
         for (int p = 0; p < 3; ++p) quiet(p);
         down.reset();
         held.clear();
+        pedal = false; bend[17] = 8192; mod[17] = 0; applyPitch(17, 0);
+        for (int ch : { 0, 3, 4 }) if (auto* f = synth(ch)) tsf_channel_midi_control(f, ch, 64, 0);
         for (int c = 0; c < 10; ++c) if (auto* f = synth(c)) tsf_channel_note_off_all(f, c);
     }
     void resetPattern() {
@@ -241,6 +245,12 @@ public:
             if (playing && wait <= 0) tick();
             int len = jmin(n - done, 4096);
             if (playing) len = jmin(len, jmax(1, (int) std::ceil(wait)));
+            if (std::any_of(mod, mod + 18, [](int v) { return v > 0; })) {
+                len = jmin(len, 256);
+                lfo = std::fmod(lfo + len * 5.5 / rate, 1.0);
+                const double vib = std::sin(lfo * MathConstants<double>::twoPi);
+                for (int i = 0; i < 18; ++i) if (mod[i] > 0) applyPitch(i, vib);
+            }
             if (!banks.empty()) {
                 auto addOut = [&](const float* src) { for (int c = 0; c < jmin(2, chans); ++c) FloatVectorOperations::add(out[c] + done, src + c * len, len); };
                 for (auto& b : banks) { tsf_render_float(b->hand, tmp.data(), len, 0); addOut(tmp.data()); }
@@ -299,6 +309,20 @@ private:
         tsf* fx[16] {}; };                          // salinan untuk track ber-efek
     std::vector<std::unique_ptr<Bank>> banks;
     int chBank[10] {}, trBank[17] {};
+    // indeks 0..15 track Creator, 17 = tangan (LEFT, RH 1, RH 2)
+    int bend[18], mod[18] {}; double lfo = 0; bool pedal = false;
+    // TinySoundFont tidak punya mod wheel, jadi vibrato dibuat lewat pitch wheel
+    void applyPitch(int i, double vib) {
+        const int v = jlimit(0, 16383, bend[i] + roundToInt(vib * mod[i] * 1600.0 / 127.0));
+        if (i == 17) { for (int ch : { 0, 3, 4 }) if (auto* f = synth(ch)) tsf_channel_set_pitchwheel(f, ch, v); }
+        else if (auto* f = trackSynth(i)) tsf_channel_set_pitchwheel(f, 10 + i, v);
+    }
+    void trackControl(int t, const MidiMessage& m) {
+        if (tvst[t]) { auto c = m; c.setChannel(1); tmidi[t].addEvent(c, 0); return; }
+        if (m.isPitchWheel()) { bend[t] = m.getPitchWheelValue(); applyPitch(t, 0); }
+        else if (m.isController() && m.getControllerNumber() == 1) { mod[t] = m.getControllerValue(); applyPitch(t, 0); }
+        else if (m.isController()) if (auto* f = trackSynth(t)) tsf_channel_midi_control(f, 10 + t, m.getControllerNumber(), m.getControllerValue());
+    }
     tsf* synth(int ch) const {
         if (banks.empty()) return nullptr;
         auto& b = *banks[(size_t) chBank[ch]];
@@ -355,6 +379,9 @@ private:
     }
     void handle(const MidiMessage& m) {
         if (control(m)) return;
+        if (m.isController() && m.getControllerNumber() == 64) pedal = m.getControllerValue() >= 64;
+        if (const int t = creatorTrack; t >= 0 && (m.isController() || m.isPitchWheel() || m.isChannelPressure() || m.isAftertouch())) {
+            trackControl(t, m); return; }
         if (creatorTrack >= 0 && m.isNoteOnOrOff()) {   // lembar 2: RH 1 dll. tidak berbunyi
             const int n = m.getNoteNumber();   // Note Off selalu ke track tempat Note On dibunyikan
             if (m.isNoteOn()) { keyTrack[n] = creatorTrack; inVel[n] = m.getVelocity(); }
@@ -379,8 +406,8 @@ private:
             down.reset(k);
             bool low = false, high = false;
             for (int i = 0; i < 128; ++i) if (down[i]) (i < split ? low : high) = true;
-            if (!low) { quiet(0); for (int i = 0; i < split; ++i) vmidi[1].addEvent(MidiMessage::noteOff(1, i), 0); }
-            if (!high) { quiet(2); if (acmp || !low) quiet(1); }
+            if (!low) { if (!pedal) quiet(0); for (int i = 0; i < split; ++i) vmidi[1].addEvent(MidiMessage::noteOff(1, i), 0); }
+            if (!high && !pedal) { quiet(2); if (acmp || !low) quiet(1); }
             sent[k] = -1;
             if (held.contains(k)) {
                 held.removeFirstMatchingValue(k);
@@ -390,12 +417,13 @@ private:
             for (int p = 0; p < 3; ++p) {
                 if (m.isController() && learning[p]) { exprCC[p] = m.getControllerNumber(); learning[p] = false; }
                 if (m.isController() && m.getControllerNumber() == exprCC[p]) exprVal[p] = m.getControllerValue(), vmidi[p].addEvent(MidiMessage::controllerEvent(1, 11, m.getControllerValue()), 0);
-                else vmidi[p].addEvent(m, 0);
+                else { auto c = m; c.setChannel(1); vmidi[p].addEvent(c, 0); }
             }
-            for (auto& b : banks) {
-                if (m.isController()) tsf_channel_midi_control(b->hand, 0, m.getControllerNumber(), m.getControllerValue());
-                else if (m.isPitchWheel()) tsf_channel_set_pitchwheel(b->hand, 0, m.getPitchWheelValue());
-            }
+            if (m.isPitchWheel()) { bend[17] = m.getPitchWheelValue(); applyPitch(17, 0); }
+            else if (m.isController() && m.getControllerNumber() == 1) { mod[17] = m.getControllerValue(); applyPitch(17, 0); }
+            else if (m.isController()) for (int ch : { 0, 3, 4 }) if (auto* f = synth(ch)) tsf_channel_midi_control(f, ch, m.getControllerNumber(), m.getControllerValue());
+            // pedal dilepas dan tidak ada tuts ditekan: pastikan VST benar-benar diam
+            if (m.isController() && m.getControllerNumber() == 64 && !pedal && down.none()) for (int p = 0; p < 3; ++p) quiet(p);
         }
     }
     void detect() {
@@ -672,7 +700,7 @@ struct CStrip : Component {
 struct StyleCreator : Component, private Timer, private MidiKeyboardState::Listener {
     static constexpr int numSec = 25, maxTracks = 16, rowH = 12;
     struct Grid : Component, FileDragAndDropTarget {
-        StyleCreator& o; Point<int> from; Rectangle<int> band; int drawing = -1, hit = -1; bool right = false, shifted = false; std::vector<std::pair<int, CNote>> moving;
+        StyleCreator& o; Point<int> from; Rectangle<int> band; int drawing = -1, hit = -1; bool right = false, shifted = false; int resizing = 0; double fixedEnd = 0; std::vector<std::pair<int, CNote>> moving;
         Grid(StyleCreator& s) : o(s) {}
         bool isInterestedInFileDrag(const StringArray& files) override { return files.size() > 0 && File(files[0]).hasFileExtension("mid;midi"); }
         void filesDropped(const StringArray& files, int x, int) override { o.importMidi(File(files[0]), std::floor(x / o.ppb / o.snapLen()) * o.snapLen()); }
@@ -684,12 +712,13 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
             }
             const double barLen = o.barLen(); double step = o.snapLen();
             while (step * o.ppb < 5) step *= 2;
-            for (double b = 0; b * o.ppb < getWidth(); b += step) {
-                g.setColour(Colours::white.withAlpha(std::fmod(b, barLen) < 0.01 ? 0.6f : std::fmod(b, 1.0) < 0.01 ? 0.25f : 0.08f));
+            const auto clip = g.getClipBounds();
+            for (double b = std::floor(clip.getX() / o.ppb / step) * step; b * o.ppb < clip.getRight(); b += step) {
+                g.setColour(Colours::white.withAlpha(std::fmod(b, barLen) < 0.01 ? 0.6f : std::fmod(b, 1.0) < 0.01 ? 0.42f : 0.2f));
                 g.fillRect((int) (b * o.ppb), 0, 1, getHeight());
             }
             g.setColour(Colours::white.withAlpha(0.6f));
-            for (double b = 0; b * o.ppb < getWidth(); b += barLen) g.fillRect((int) (b * o.ppb), 0, 1, getHeight());
+            for (double b = 0; b * o.ppb < getWidth(); b += barLen) g.fillRect((int) (b * o.ppb), 0, 2, getHeight());
             for (auto& n : o.sec().notes) {
                 if (n.track != o.track) continue;   // hanya not track yang dipilih
                 const auto r = rect(n); const float light = 0.45f + 0.55f * n.vel / 127.0f;   // makin pelan makin gelap
@@ -698,12 +727,34 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
             g.setColour(Colours::white.withAlpha(0.2f)); g.fillRect(band);
             g.setColour(Colours::red); g.fillRect((int) (o.pos * o.ppb), 0, 2, getHeight());
         }
+        // -1 tepi kiri, 1 tepi kanan, 0 bukan tepi
+        int edgeAt(Point<int> p, int& index) {
+            auto& v = o.sec().notes;
+            for (int i = (int) v.size(); --i >= 0;) {
+                if (v[i].track != o.track) continue;
+                const auto r = rect(v[i]).expanded(2, 0);
+                if (!r.contains(p)) continue;
+                const int zone = jlimit(2, 7, r.getWidth() / 3);
+                index = i;
+                return p.x >= r.getRight() - zone ? 1 : p.x < r.getX() + zone ? -1 : 0;
+            }
+            return 0;
+        }
+        void mouseMove(const MouseEvent& ev) override {
+            int i = -1;
+            setMouseCursor(edgeAt(ev.getPosition(), i) != 0 ? MouseCursor::LeftRightResizeCursor : MouseCursor::NormalCursor);
+        }
         void mouseDown(const MouseEvent& ev) override {
             o.grabKeyboardFocus();   // tombol arah menggerakkan not
             from = ev.getPosition(); drawing = -1; hit = -1; right = ev.mods.isPopupMenu(); shifted = false; moving.clear();
             auto& v = o.sec().notes;
             for (int i = (int) v.size(); --i >= 0;) if (v[i].track == o.track && rect(v[i]).contains(from)) { hit = i; break; }
+            resizing = 0;
             if (right) return;
+            int edge = -1;
+            if (const int side = edgeAt(from, edge); side != 0) {
+                o.clearSel(); v[edge].sel = true; hit = edge; resizing = side; fixedEnd = v[edge].start + v[edge].len; repaint(); return;
+            }
             if (!o.drawMode) {
                 if (hit >= 0 && !v[hit].sel && !(ev.mods.isCommandDown() || ev.mods.isShiftDown())) { o.clearSel(); v[hit].sel = true; repaint(); }
                 return;
@@ -714,7 +765,15 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
             drawing = (int) v.size() - 1; o.blip(v.back().key, v.back().vel); repaint();
         }
         void mouseDrag(const MouseEvent& ev) override {
-            if (drawing >= 0 && !right) { auto& n = o.sec().notes[drawing]; const double q = o.snapLen(); n.len = jmax(q, std::ceil((ev.x / o.ppb - n.start) / q) * q); }
+            if (resizing != 0) {
+                if (hit < 0 || !ev.mouseWasDraggedSinceMouseDown()) return;
+                if (!shifted) { o.silence(); shifted = true; }
+                auto& n = o.sec().notes[(size_t) hit];
+                const double q = o.snapLen(), x = std::round(ev.x / o.ppb / q) * q;
+                if (resizing > 0) n.len = jmax(q, x - n.start);
+                else { n.start = jmax(0.0, jmin(x, fixedEnd - q)); n.len = fixedEnd - n.start; }
+            }
+            else if (drawing >= 0 && !right) { auto& n = o.sec().notes[drawing]; const double q = o.snapLen(); n.len = jmax(q, std::ceil((ev.x / o.ppb - n.start) / q) * q); }
             else if (!right && !o.drawMode && hit >= 0) { if (ev.mouseWasDraggedSinceMouseDown()) drag(ev); }
             else if ((right || !o.drawMode) && ev.mouseWasDraggedSinceMouseDown()) {   // blok not
                 band = Rectangle<int>(from, ev.getPosition()).expanded(1);
@@ -740,6 +799,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         }
         void mouseUp(const MouseEvent& ev) override {
             band = {}; drawing = -1; moving.clear();
+            if (resizing != 0) { resizing = 0; repaint(); return; }
             if (!ev.mouseWasDraggedSinceMouseDown()) {
                 auto& v = o.sec().notes;
                 if (right) {
@@ -1095,15 +1155,26 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         auto setBars = [this, i](double v) { secs[i].bars = jmax(0.5, v); fit(); };
         const double now = secs[i].bars;
         bar.addItem("Tambah 0,5", [=] { setBars(now + 0.5); }); bar.addItem("Kurangi 0,5", now > 0.5, false, [=] { setBars(now - 0.5); });
-        for (double v : { 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 8.0, 16.0 }) bar.addItem(String(v) + " bar", true, now == v, [=] { setBars(v); });
+        for (double v : { 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 8.0, 16.0, 32.0, 64.0, 100.0 }) bar.addItem(String(v) + " bar", true, now == v, [=] { setBars(v); });
         for (int v = 0; v <= 4; ++v) mp.addItem(v == 0 ? String("Off") : String(v) + " bar", true, secs[i].midiPlus == v, [this, i, v] { secs[i].midiPlus = v; });
         auto go = [this, i](int d) { secs[i].dest = d; };
         for (int k = 0; k < numSec; ++k) if (k != i) to.addItem(secName(k), true, secs[i].dest == k + 2, [=] { go(k + 2); });
         dest.addItem("None", true, secs[i].dest == 0, [=] { go(0); });
         dest.addItem("Previous Playing", true, secs[i].dest == 1, [=] { go(1); });
         dest.addSubMenu("To Section", to);
-        m.addSubMenu("Bar (" + String(now) + ")", bar); m.addSubMenu("MIDI Plus", mp); m.addSubMenu("Tujuan", dest);
+        m.addSubMenu("Bar (" + String(now) + ")", bar); m.addItem("Ketik jumlah bar...", [this, i] { askBars(i); }); m.addSubMenu("MIDI Plus", mp); m.addSubMenu("Tujuan", dest);
         m.showMenuAsync(PopupMenu::Options().withTargetComponent(secB[i]));
+    }
+    void askBars(int i) {
+        auto* w = new AlertWindow("Jumlah bar " + secName(i), "Ketik jumlah bar (boleh 32, 100, atau lebih)", MessageBoxIconType::NoIcon, this);
+        w->addTextEditor("bars", String(secs[i].bars));
+        w->getTextEditor("bars")->setInputRestrictions(7, "0123456789.,");
+        w->addButton("OK", 1, KeyPress(KeyPress::returnKey)); w->addButton("Batal", 0, KeyPress(KeyPress::escapeKey));
+        Component::SafePointer<StyleCreator> safe(this);
+        w->enterModalState(true, ModalCallbackFunction::create([safe, w, i](int result) {
+            const double v = w->getTextEditorContents("bars").replaceCharacter(',', '.').getDoubleValue();
+            if (safe && result == 1 && v > 0) { safe->secs[i].bars = jlimit(0.5, 9999.0, v); safe->fit(); }
+        }), true);
     }
     void importMidi(const File& file, double at) {
         FileInputStream in(file); MidiFile mf;
@@ -1124,7 +1195,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     }
     void deleteSel() {
         auto& v = sec().notes;
-        grid.drawing = grid.hit = -1; grid.moving.clear();
+        grid.drawing = grid.hit = -1; grid.resizing = 0; grid.moving.clear();
         v.erase(std::remove_if(v.begin(), v.end(), [](const CNote& n) { return n.sel; }), v.end()); silence(); grid.repaint();
     }
     void seek(double beat) {   // loncat ke awal bar yang diklik
