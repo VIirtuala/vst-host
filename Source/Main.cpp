@@ -457,6 +457,19 @@ struct Wiring : Component {
     }
 };
 
+#if JUCE_WINDOWS && JUCE_64BIT
+extern "C" __declspec(dllimport) long long __stdcall SetWindowLongPtrW(void*, int, long long);
+#endif
+// Jadikan jendela VST "milik" jendela utama: selalu di depannya, menu plugin tetap bisa muncul
+static void stayAbove(Component& window, Component& owner) {
+   #if JUCE_WINDOWS && JUCE_64BIT
+    auto* w = window.getPeer(); auto* o = owner.getTopLevelComponent()->getPeer();
+    if (w && o) SetWindowLongPtrW(w->getNativeHandle(), -8 /* GWLP_HWNDPARENT */, (long long) o->getNativeHandle());
+   #else
+    ignoreUnused(owner); window.setAlwaysOnTop(true);
+   #endif
+}
+
 struct PluginWindow : DocumentWindow {
     TextButton save { "SAVE" }, learn;
     struct Body : Component {
@@ -570,7 +583,7 @@ struct CStrip : Component {
     }
 };
 struct StyleCreator : Component, private Timer, private MidiKeyboardState::Listener {
-    static constexpr int numSec = 25, maxTracks = 16, rowH = 14;
+    static constexpr int numSec = 25, maxTracks = 16, rowH = 12;
     struct Grid : Component {
         StyleCreator& o; Point<int> from; Rectangle<int> band; int drawing = -1;
         Grid(StyleCreator& s) : o(s) {}
@@ -644,14 +657,14 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         if (!tp[i]) return;
         if (!win[i]) { win[i] = std::make_unique<PluginWindow>(*tp[i], winWire); win[i]->save.setVisible(false);
             if (auto* b = dynamic_cast<PluginWindow::Body*>(win[i]->getContentComponent())) b->fit(); }
-        win[i]->setVisible(true); win[i]->toFront(true);
+        win[i]->setVisible(true); stayAbove(*win[i], *this); win[i]->toFront(true);
     }
     std::vector<CNote> pads[4]; TextButton back { "KEMBALI" };
     Slider gridScroll { Slider::LinearHorizontal, Slider::NoTextBox };
     std::function<void()> onBack; File current; String lastXml;
     CSection secs[numSec]; std::vector<CNote> clip;
     int cur = 0, track = 0, tracks = 8, lastClick = -1; double ppb = 100, pos = 0, lastMs = 0; bool drawMode = true, playing = false;
-    Label title; Slider tempo { Slider::IncDecButtons, Slider::TextBoxLeft }, zoom { Slider::LinearHorizontal, Slider::NoTextBox }, keyScroll { Slider::LinearHorizontal, Slider::NoTextBox };
+    Label title; Slider tempo { Slider::IncDecButtons, Slider::TextBoxLeft }, zoom { Slider::LinearHorizontal, Slider::NoTextBox }, keyScroll { Slider::LinearVertical, Slider::NoTextBox };
     ComboBox meter, root; TextButton save { "SIMPAN" }, open { "BUKA" }, preview { "PREVIEW\nklik: add picture" }, plus { "+" };
     TextButton tool[6] { TextButton(String::fromUTF8("\xe2\x86\x96 SELECT")), TextButton(String::fromUTF8("\xe2\x9c\x8e DRAW")), TextButton("METRONOME"), TextButton("RECORD"), TextButton("PLAY"), TextButton("STOP") };
     TextButton secB[numSec]; ImageComponent picture; File pictureFile;
@@ -669,7 +682,37 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         }
     };
     Grid grid { *this }; RollView view; Ruler ruler { *this }; Viewport mixView; Component mixer; OwnedArray<CStrip> strips;
-    MidiKeyboardState kb; MidiKeyboardComponent piano { kb, MidiKeyboardComponent::horizontalKeyboard };
+    MidiKeyboardState kb;
+    struct Keys : Component {
+        StyleCreator& o; int held = -1; std::bitset<128> shown;
+        Keys(StyleCreator& s) : o(s) {}
+        int keyAt(int y) const { return jlimit(0, 127, 127 - (y + o.view.getViewPositionY()) / rowH); }
+        void paint(Graphics& g) override {
+            g.setFont(FontOptions(11.0f));
+            for (int k = 0; k < 128; ++k) {
+                const int y = (127 - k) * rowH - o.view.getViewPositionY();
+                if (y + rowH < 0 || y > getHeight()) continue;
+                const bool black = MidiMessage::isMidiNoteBlack(k);
+                g.setColour(o.kb.isNoteOnForChannels(0xffff, k) ? Colour(0xff8fd8ff) : black ? Colour(0xff151515) : Colours::white);
+                g.fillRect(0, y, black ? getWidth() * 2 / 3 : getWidth(), rowH - 1);
+                if (k % 12 == 0) { g.setColour(Colours::black); g.drawText("C" + String(k / 12 - 1), 0, y, getWidth() - 4, rowH, Justification::right); }
+            }
+        }
+        void press(int k) {
+            if (k == held) return;
+            if (held >= 0) o.kb.noteOff(1, held, 0.0f);
+            held = k; if (k >= 0) o.kb.noteOn(1, k, 0.8f);
+            repaint();
+        }
+        void mouseDown(const MouseEvent& ev) override { press(keyAt(ev.y)); }
+        void mouseDrag(const MouseEvent& ev) override { press(keyAt(ev.y)); }
+        void mouseUp(const MouseEvent&) override { press(-1); }
+        void mouseWheelMove(const MouseEvent& ev, const MouseWheelDetails& w) override { o.view.mouseWheelMove(ev.getEventRelativeTo(&o.view), w); }
+        void refresh() {
+            std::bitset<128> now; for (int k = 0; k < 128; ++k) now[(size_t) k] = o.kb.isNoteOnForChannels(0xffff, k);
+            if (now != shown) { shown = now; repaint(); }
+        }
+    } keys { *this };
     std::unique_ptr<FileChooser> chooser; std::map<int, double> recording;
 
     static String secName(int i) { return i < 8 ? "INTRO " + String(i + 1) : i < 16 ? "VAR " + String(i - 7) : i < 20 ? "FILL " + String(i - 15) : i == 20 ? String("BREAK") : "END " + String(i - 20); }
@@ -680,7 +723,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
 
     StyleCreator(Engine& en) : e(en) {
         setSize(1900, 872);
-        for (auto* c : std::initializer_list<Component*> { &title, &tempo, &meter, &root, &save, &open, &preview, &picture, &zoom, &view, &mixView, &piano, &keyScroll }) addAndMakeVisible(c);
+        for (auto* c : std::initializer_list<Component*> { &title, &tempo, &meter, &root, &save, &open, &preview, &picture, &zoom, &view, &mixView, &keys, &keyScroll }) addAndMakeVisible(c);
         title.setText("New Style", dontSendNotification); title.setEditable(true);
         title.setColour(Label::backgroundColourId, Colours::white); title.setColour(Label::textColourId, Colours::black); title.setColour(Label::textWhenEditingColourId, Colours::black);
         title.setBounds(10, 8, 270, 36); addAndMakeVisible(back); back.setBounds(286, 8, 86, 36); back.onClick = [this] { if (onBack) onBack(); };
@@ -708,24 +751,25 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
             secB[i].setTriggeredOnMouseDown(true);
             secB[i].onClick = [this, i] { const bool menu = ModifierKeys::currentModifiers.isPopupMenu(); select(i); if (menu) sectionMenu(i); };
         }
-        view.setViewedComponent(&grid, false); view.setScrollBarsShown(true, false, false, true); view.setBounds(246, 166, 1644, 528);
-        addAndMakeVisible(ruler); ruler.setBounds(246, 144, 1644, 22); view.moved = [this] { ruler.repaint(); };
-        addAndMakeVisible(gridScroll); gridScroll.setBounds(246, 696, 1644, 22); gridScroll.setRange(0.0, 1.0);
+        view.setViewedComponent(&grid, false); view.setScrollBarsShown(true, false, false, true); view.setBounds(86, 166, 1804, 508);
+        addAndMakeVisible(ruler); ruler.setBounds(86, 144, 1804, 22);
+        view.moved = [this] { ruler.repaint(); keys.repaint();
+            keyScroll.setValue(1.0 - view.getViewPositionY() / (double) jmax(1, grid.getHeight() - view.getMaximumVisibleHeight()), dontSendNotification);
+            gridScroll.setValue(view.getViewPositionX() / (double) jmax(1, grid.getWidth() - view.getMaximumVisibleWidth()), dontSendNotification); };
+        addAndMakeVisible(gridScroll); gridScroll.setBounds(86, 676, 1804, 20); gridScroll.setRange(0.0, 1.0);
         gridScroll.onValueChange = [this] { view.setViewPosition((int) (gridScroll.getValue() * jmax(0, grid.getWidth() - view.getMaximumVisibleWidth())), view.getViewPositionY()); };
-        mixView.setViewedComponent(&mixer, false); mixView.setScrollBarsShown(true, false); mixView.setBounds(10, 144, 228, 576);
+        mixView.setViewedComponent(&mixer, false); mixView.setScrollBarsShown(false, true); mixView.setBounds(10, 702, 1880, 168);
         mixer.addAndMakeVisible(plus); plus.onClick = [this] { if (tracks < maxTracks) { addStrip(tracks); ++tracks; layoutMixer(); } };
         const char* names[] = { "Rhythm", "Bass", "Chord 1", "Chord 2", "Pad", "Phrase 1", "Phrase 2", "Drums" };
         for (int i = 0; i < tracks; ++i) { addStrip(i); strips[i]->name.setText(names[i], dontSendNotification); }
         layoutMixer();
-        piano.setAvailableRange(0, 127); piano.setKeyWidth(52.0f); piano.setScrollButtonWidth(16); piano.setBounds(10, 726, 1880, 116);
-        piano.setWantsKeyboardFocus(false); piano.setColour(MidiKeyboardComponent::keyDownOverlayColourId, Colour(0xff8fd8ff));
-        keyScroll.setRange(0, 96, 1); keyScroll.setValue(36); keyScroll.setBounds(10, 846, 1880, 20);
-        keyScroll.onValueChange = [this] { const int k = (int) keyScroll.getValue(); piano.setLowestVisibleKey(k); }; piano.setLowestVisibleKey(36);
+        keys.setBounds(30, 166, 52, 508); keyScroll.setBounds(8, 166, 18, 508); keyScroll.setRange(0.0, 1.0);
+        keyScroll.onValueChange = [this] { view.setViewPosition(view.getViewPositionX(), roundToInt((1.0 - keyScroll.getValue()) * jmax(0, grid.getHeight() - view.getMaximumVisibleHeight()))); };
         kb.addListener(this);
         setDraw(true); select(0);
         view.setViewPosition(0, (127 - 72) * rowH);
         lastXml = makeXml()->toString();
-        midiPoll.f = [this] { pollMidi(); }; midiPoll.startTimer(20);
+        midiPoll.f = [this] { pollMidi(); keys.refresh(); }; midiPoll.startTimer(20);
         autosave.f = [this] { watchVst(); autoSave(); }; autosave.startTimer(1000);
     }
     ~StyleCreator() override {
@@ -759,8 +803,8 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         s->solo.setClickingTogglesState(true); s->mute.setClickingTogglesState(true);
     }
     void layoutMixer() {
-        for (int i = 0; i < strips.size(); ++i) strips[i]->setBounds(0, i * 154, 210, 150);
-        plus.setBounds(83, tracks * 154 + 4, 44, 36); plus.setEnabled(tracks < maxTracks); mixer.setSize(210, tracks * 154 + 44); pick(track);
+        for (int i = 0; i < strips.size(); ++i) strips[i]->setBounds(i * 214, 0, 210, 150);
+        plus.setBounds(tracks * 214 + 4, 53, 44, 44); plus.setEnabled(tracks < maxTracks); mixer.setSize(tracks * 214 + 56, 150); pick(track);
     }
     void mouseDown(const MouseEvent& ev) override { for (int i = 0; i < strips.size(); ++i) if (ev.eventComponent == &strips[i]->name) pick(i); }
     void pick(int i) {
@@ -1568,7 +1612,7 @@ private:
                 if (!ModifierKeys::currentModifiers.isShiftDown() && locked[p]) return;
                 locked[p] = false; e.learning[p] = true; };
         }
-        editor[p]->setVisible(true); editor[p]->toFront(true);
+        editor[p]->setVisible(true); stayAbove(*editor[p], *this); editor[p]->toFront(true);
     }
     static Rectangle<int> bankRect(int i) { return { 1050 + (i % 8) * 106, 440 + (i / 8) * 46, 104, 43 }; }
     // Bank 1 memakai nama file lama supaya simpanan yang sudah ada tetap terbaca.
@@ -1686,7 +1730,8 @@ private:
                 for (int n = 0; n < 16; ++n) grid[r][n]->setToggleState(e.drum[v][r][n], dontSendNotification);
         }
         spectrum();
-        if (isShowing() && Component::getCurrentlyFocusedComponent() == nullptr && Process::isForegroundProcess()) grabKeyboardFocus();
+        if (isShowing() && Component::getCurrentlyFocusedComponent() == nullptr && Process::isForegroundProcess()
+            && getPeer() != nullptr && getPeer()->isFocused()) grabKeyboardFocus();
         for (int code : e.takeHits()) {
             if (learnBox && learnMidi && waiting >= 0) { assign(true, waiting, code); waiting = -1; refreshLearn(); }
             else for (int a = 18; a < numActions; ++a) if (midiMap[a] == code) { perform(a); break; }
@@ -1791,6 +1836,10 @@ struct App : JUCEApplication {
     const String getApplicationName() override { return "PC Arranger Studio"; }
     const String getApplicationVersion() override { return "0.8.0"; }
     void initialise(const String&) override {
+        SystemStats::setApplicationCrashHandler([](void*) {
+            const auto f = File::getSpecialLocation(File::userDocumentsDirectory).getChildFile("V Arranger/crash.txt");
+            f.create(); f.appendText(Time::getCurrentTime().toString(true, true) + "\n" + SystemStats::getStackBacktrace() + "\n");
+        });
         w = std::make_unique<Window>();
         if (auto* peer = w->getPeer()) peer->setIcon(appIcon());
         makeShortcut();
