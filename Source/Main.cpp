@@ -64,7 +64,7 @@ public:
             i.setTimeSignature(TimeSignature { 4, 4 }); i.setTimeInSeconds(ppq.load() * 60.0 / bpm.load()); return i;
         }
     } head;
-    struct Fx { tsf* t = nullptr; Reverb rv; std::vector<float> d[2]; int p = 0; bool rev = false, dly = false; float revAmt = 0.5f, dlyAmt = 0.5f; } fx[16];
+    struct Fx { bool own = false; Reverb rv; std::vector<float> d[2]; int p = 0; bool rev = false, dly = false; float revAmt = 0.5f, dlyAmt = 0.5f; } fx[16];
     AudioPluginInstance* tvst[16] {}; MidiBuffer tmidi[16]; float tgain[16] {};
     void setTrackVst(int t, AudioPluginInstance* v) {
         if (v) v->prepareToPlay(rate, block);
@@ -73,7 +73,10 @@ public:
     void setFx(int t, bool rev, bool dly, float ra, float da) {
         const ScopedLock l(lock); auto& f = fx[t]; f.revAmt = ra; f.dlyAmt = da;
         Reverb::Parameters rp; rp.dryLevel = 0.5f; rp.wetLevel = 0.4f * ra; f.rv.setParameters(rp);
-        if ((rev || dly) && !f.t && font) { f.t = tsf_copy(font); if (f.t) tsf_set_max_voices(f.t, 256); if (f.t) tsf_set_output(f.t, TSF_STEREO_UNWEAVED, (int) rate, -6.0f); }
+        if ((rev || dly) && !f.own && !banks.empty()) {
+            for (auto& b : banks) { tsf_channel_note_off_all(b->hand, 10 + t); b->fx[t] = makeCopy(b->hand); }
+            f.own = true;
+        }
         if (rev && !f.rev) { f.rv.setSampleRate(rate); f.rv.reset(); }
         if (dly && !f.dly) { for (auto& d : f.d) d.assign((size_t) (rate * 0.375), 0.0f); f.p = 0; }
         f.rev = rev; f.dly = dly;
@@ -89,18 +92,21 @@ public:
     }
     void cSetup(int t, int preset, float db, bool drums) {
         const ScopedLock l(lock); if (t < 16) tgain[t] = db <= -26.0f ? 0.0f : Decibels::decibelsToGain(db);
-        if (!font) return;
-        auto* font = t < 16 && fx[t].t ? fx[t].t : this->font;
-        if (preset >= 0 && preset < tsf_get_presetcount(font)) tsf_channel_set_presetindex(font, 10 + t, preset);
-        else tsf_channel_set_presetnumber(font, 10 + t, 0, drums ? 1 : 0);
-        tsf_channel_set_volume(font, 10 + t, db <= -26.0f ? 0.0f : Decibels::decibelsToGain(db));
+        if (banks.empty()) return;
+        int local = preset;
+        const int b = locate(local);
+        if (b != trBank[t]) { if (auto* old = trackSynth(t)) tsf_channel_note_off_all(old, 10 + t); trBank[t] = b; }
+        auto* f = trackSynth(t); if (!f) return;
+        if (local >= 0) tsf_channel_set_presetindex(f, 10 + t, local);
+        else tsf_channel_set_presetnumber(f, 10 + t, 0, drums ? 1 : 0);
+        tsf_channel_set_volume(f, 10 + t, db <= -26.0f ? 0.0f : Decibels::decibelsToGain(db));
     }
     std::bitset<128> tsounding[17]; int keyTrack[128] {}; std::atomic<int> inVel[128] {};
     void cNote(int t, int key, float vel) {
-        const ScopedLock l(lock); if (!font) return;
+        const ScopedLock l(lock); if (banks.empty()) return;
         tsounding[t].set((size_t) key, vel > 0);
         if (t < 16 && tvst[t]) { tmidi[t].addEvent(vel > 0 ? MidiMessage::noteOn(1, key, vel) : MidiMessage::noteOff(1, key), 0); return; }
-        auto* f = t < 16 && fx[t].t ? fx[t].t : font;
+        auto* f = trackSynth(t); if (!f) return;
         if (t == 16 && vel > 0) tsf_channel_set_presetnumber(f, 26, 0, 1);
         if (vel > 0) tsf_channel_note_on(f, 10 + t, key, vel); else tsf_channel_note_off(f, 10 + t, key);
     }
@@ -112,25 +118,42 @@ public:
             tmidi[t].addEvent(MidiMessage::allNotesOff(1), 0);
         }
         tsounding[t].reset();
-        auto* f = t < 16 && fx[t].t ? fx[t].t : font;
+        auto* f = trackSynth(t);
         if (f) tsf_channel_note_off_all(f, 10 + t);
     }
     void power(int p, bool b) {
         const int ch[] = { 3, 0, 4 };
         const ScopedLock l(lock); on[p] = b;
-        if (!b) { quiet(p); if (font) tsf_channel_note_off_all(font, ch[p]); }
+        if (!b) { quiet(p); if (auto* f = synth(ch[p])) tsf_channel_note_off_all(f, ch[p]); }
     }
     void part(int p, int ch, const MidiMessage& m) {
         if (vst[p]) { auto c = m; c.setChannel(1); vmidi[p].addEvent(c, 0); if (m.isNoteOn()) energy[m.getNoteNumber() % 12] = m.getFloatVelocity(); }
         else note(ch, m.getNoteNumber(), m.getFloatVelocity());
     }
-    StringArray presets() { const ScopedLock l(lock); StringArray a; if (font) for (int i = 0; i < tsf_get_presetcount(font); ++i) a.add(tsf_get_presetname(font, i)); return a; }
-    void setPreset(int ch, int index) { const ScopedLock l(lock); if (font && index >= 0) tsf_channel_set_presetindex(font, ch, index); }
+    // Daftar preset gabungan: SoundFont pertama dulu, lalu yang ditambahkan (nomor lama tidak bergeser)
+    StringArray presets() {
+        const ScopedLock l(lock); StringArray a;
+        for (size_t b = 0; b < banks.size(); ++b) {
+            auto* f = banks[b]->hand;
+            for (int i = 0; i < tsf_get_presetcount(f); ++i)
+                a.add(String(tsf_get_presetname(f, i)) + (b == 0 ? String() : " [" + banks[b]->file.getFileNameWithoutExtension() + "]"));
+        }
+        return a;
+    }
+    StringArray fontPaths() { const ScopedLock l(lock); StringArray a; for (auto& b : banks) a.add(b->file.getFullPathName()); return a; }
+    void setPreset(int ch, int index) {
+        const ScopedLock l(lock);
+        if (banks.empty() || index < 0) return;
+        const int b = locate(index); if (index < 0) return;
+        if (b != chBank[ch]) { tsf_channel_note_off_all(synth(ch), ch); chBank[ch] = b; }
+        tsf_channel_set_presetindex(synth(ch), ch, index);
+        tsf_channel_set_volume(synth(ch), ch, vol[ch]);
+    }
     Engine() { for (int p = 0; p < 3; ++p) { exprCC[p] = -1; exprVal[p] = 100; wire[p][0] = 0; wire[p][1] = 1; on[p] = p == 1; learning[p] = false; } resetPattern(); std::fill(sent, sent + 128, -1); }
     void setVolume(int ch, float db) {
         const ScopedLock l(lock);
         vol[ch] = db <= -26.0f ? 0.0f : Decibels::decibelsToGain(db);
-        if (font) tsf_channel_set_volume(synth(ch), ch, vol[ch]);
+        if (auto* f = synth(ch)) tsf_channel_set_volume(f, ch, vol[ch]);
     }
     void panic() {
         stop();
@@ -138,7 +161,7 @@ public:
         for (int p = 0; p < 3; ++p) quiet(p);
         down.reset();
         held.clear();
-        if (font) for (int c = 0; c < 10; ++c) tsf_channel_note_off_all(synth(c), c);
+        for (int c = 0; c < 10; ++c) if (auto* f = synth(c)) tsf_channel_note_off_all(f, c);
     }
     void resetPattern() {
         for (int v = 0; v < 2; ++v)
@@ -148,9 +171,11 @@ public:
                 drum[v][2][n] = v == 1 || n % 2 == 0;
             }
     }
-    ~Engine() override { for (auto& f : fx) if (f.t) tsf_close(f.t); if (styleFont) tsf_close(styleFont); if (font) tsf_close(font); }
+    ~Engine() override { closeBanks(); }
 
+    // Menambah SoundFont; yang sudah dimuat tetap ada
     bool load(const File& file) {
+        { const ScopedLock l(lock); for (auto& b : banks) if (b->file == file) return true; }
         MemoryBlock data;
         if (!file.loadFileAsData(data)) return false;
         auto* f = tsf_load_memory(data.getData(), (int) data.getSize());
@@ -164,12 +189,23 @@ public:
         tsf_channel_set_presetnumber(st, 9, 0, 1);
         tsf_channel_set_presetnumber(f, 3, 48, 0);
         tsf_channel_set_presetnumber(f, 4, 48, 0);
-        tsf *old, *oldStyle;
-        { const ScopedLock l(lock); old = font; oldStyle = styleFont; font = f; styleFont = st; }
-        if (oldStyle) tsf_close(oldStyle);
-        if (old) tsf_close(old);
-        for (int c = 0; c < 10; ++c) setVolume(c, vol[c] > 0 ? Decibels::gainToDecibels(vol[c]) : -26.0f);
+        auto bank = std::make_unique<Bank>();
+        bank->file = file; bank->hand = f; bank->style = st;
+        const ScopedLock l(lock);
+        for (int t = 0; t < 16; ++t) if (fx[t].own) bank->fx[t] = makeCopy(f);
+        for (int c = 0; c < 10; ++c) {
+            auto* s = c == 1 || c == 2 || c == 9 ? st : f;
+            tsf_channel_set_volume(s, c, vol[c]);
+        }
+        banks.push_back(std::move(bank));
         return true;
+    }
+    void clearFonts() {
+        panic();
+        const ScopedLock l(lock);
+        closeBanks();
+        std::fill(chBank, chBank + 10, 0); std::fill(trBank, trBank + 17, 0);
+        for (auto& f : fx) f.own = false;
     }
     void start() { const ScopedLock l(lock); fadeGain = 1.0f; fadeStep = 0.0f; step = 0; wait = 0; playing = true; }
     void stop()  { const ScopedLock l(lock); fadeGain = 1.0f; fadeStep = 0.0f; playing = false; pending = -1; release(); if (section == Intro || section == Ending || section == Fill) section = MainA; }
@@ -180,12 +216,14 @@ public:
         updateEq();
         for (auto& c : eqFilter) for (auto& f : c) f.reset();
         collector.reset(rate);
-        tmp.resize(16384);
+        tmp.resize(16384); mix.resize(16384);
         block = d->getCurrentBufferSizeSamples();
         for (auto& v : vst) if (v) v->prepareToPlay(rate, block);
         for (auto* v : tvst) if (v) v->prepareToPlay(rate, block);
-        for (auto& f : fx) if (f.t) tsf_set_output(f.t, TSF_STEREO_UNWEAVED, (int) rate, -6.0f);
-        for (auto* t : { font, styleFont }) if (t) tsf_set_output(t, TSF_STEREO_UNWEAVED, (int) rate, -6.0f);
+        for (auto& b : banks) {
+            for (auto* t : { b->hand, b->style }) tsf_set_output(t, TSF_STEREO_UNWEAVED, (int) rate, -6.0f);
+            for (auto* t : b->fx) if (t) tsf_set_output(t, TSF_STEREO_UNWEAVED, (int) rate, -6.0f);
+        }
     }
     void audioDeviceStopped() override {}
 
@@ -202,17 +240,18 @@ public:
             if (playing && wait <= 0) tick();
             int len = jmin(n - done, 4096);
             if (playing) len = jmin(len, jmax(1, (int) std::ceil(wait)));
-            if (font) {
-                tsf_render_float(font, tmp.data(), len, 0);
-                FloatVectorOperations::copy(out[0] + done, tmp.data(), len);
-                if (chans > 1) FloatVectorOperations::copy(out[1] + done, tmp.data() + len, len);
-                tsf_render_float(styleFont, tmp.data(), len, 0);
-                for (int c = 0; c < 2; ++c) for (auto& f : eqFilter[c]) f.processSamples(tmp.data() + c * len, len);
-                for (int c = 0; c < jmin(2, chans); ++c) FloatVectorOperations::add(out[c] + done, tmp.data() + c * len, len);
-                for (int t = 0; t < 16; ++t) if (auto& f = fx[t]; f.t && !tvst[t]) {
-                    tsf_render_float(f.t, tmp.data(), len, 0);
-                    fxRun(f, tmp.data(), tmp.data() + len, len);
-                    for (int c = 0; c < jmin(2, chans); ++c) FloatVectorOperations::add(out[c] + done, tmp.data() + c * len, len);
+            if (!banks.empty()) {
+                auto addOut = [&](const float* src) { for (int c = 0; c < jmin(2, chans); ++c) FloatVectorOperations::add(out[c] + done, src + c * len, len); };
+                for (auto& b : banks) { tsf_render_float(b->hand, tmp.data(), len, 0); addOut(tmp.data()); }
+                FloatVectorOperations::clear(mix.data(), len * 2);
+                for (auto& b : banks) { tsf_render_float(b->style, tmp.data(), len, 0); FloatVectorOperations::add(mix.data(), tmp.data(), len * 2); }
+                for (int c = 0; c < 2; ++c) for (auto& f : eqFilter[c]) f.processSamples(mix.data() + c * len, len);
+                addOut(mix.data());
+                for (int t = 0; t < 16; ++t) if (fx[t].own && !tvst[t]) {
+                    FloatVectorOperations::clear(mix.data(), len * 2);
+                    for (auto& b : banks) if (b->fx[t]) { tsf_render_float(b->fx[t], tmp.data(), len, 0); FloatVectorOperations::add(mix.data(), tmp.data(), len * 2); }
+                    fxRun(fx[t], mix.data(), mix.data() + len, len);
+                    addOut(mix.data());
                 }
             }
             if (playing) wait -= len;
@@ -253,17 +292,49 @@ public:
 
 private:
     CriticalSection lock;
-    tsf* font = nullptr;        // suara tangan (LEFT, RH 1, RH 2)
-    tsf* styleFont = nullptr;   // suara style (channel 1, 2, 9), hanya ini yang lewat EQ
-    tsf* synth(int ch) const { return ch == 1 || ch == 2 || ch == 9 ? styleFont : font; }
+    // satu Bank untuk tiap file SoundFont
+    struct Bank { File file; tsf* hand = nullptr;   // suara tangan (LEFT, RH 1, RH 2)
+        tsf* style = nullptr;                       // suara style (channel 1, 2, 9), hanya ini yang lewat EQ
+        tsf* fx[16] {}; };                          // salinan untuk track ber-efek
+    std::vector<std::unique_ptr<Bank>> banks;
+    int chBank[10] {}, trBank[17] {};
+    tsf* synth(int ch) const {
+        if (banks.empty()) return nullptr;
+        auto& b = *banks[(size_t) chBank[ch]];
+        return ch == 1 || ch == 2 || ch == 9 ? b.style : b.hand;
+    }
+    tsf* trackSynth(int t) const {
+        if (banks.empty()) return nullptr;
+        auto& b = *banks[(size_t) trBank[t]];
+        return t < 16 && fx[t].own ? b.fx[t] : b.hand;
+    }
+    // nomor preset gabungan -> bank; index diubah jadi nomor di bank itu (-1 kalau tidak ada)
+    int locate(int& index) const {
+        if (index >= 0)
+            for (size_t b = 0; b < banks.size(); ++b) {
+                const int n = tsf_get_presetcount(banks[b]->hand);
+                if (index < n) return (int) b;
+                index -= n;
+            }
+        index = -1; return 0;
+    }
+    tsf* makeCopy(tsf* source) const {
+        auto* c = tsf_copy(source);
+        if (c) { tsf_set_max_voices(c, 256); tsf_set_output(c, TSF_STEREO_UNWEAVED, (int) rate, -6.0f); }
+        return c;
+    }
+    void closeBanks() {
+        for (auto& b : banks) { for (auto* t : b->fx) if (t) tsf_close(t); tsf_close(b->style); tsf_close(b->hand); }
+        banks.clear();
+    }
     double rate = 44100, wait = 0;
     int step = 0, bass = -1, sent[128];
     float vol[10] { 1, 1, 1, 0, 0, 1, 1, 1, 1, 1 };
     Array<int> chordOn, held;
-    std::vector<float> tmp;
+    std::vector<float> tmp, mix;
 
-    void note(int ch, int key, float vel) { if (vel > 0) energy[key % 12] = vel; if (font) tsf_channel_note_on(synth(ch), ch, key, vel); }
-    void off(int ch, int key) { if (font) tsf_channel_note_off(synth(ch), ch, key); }
+    void note(int ch, int key, float vel) { if (vel > 0) energy[key % 12] = vel; if (auto* f = synth(ch)) tsf_channel_note_on(f, ch, key, vel); }
+    void off(int ch, int key) { if (auto* f = synth(ch)) tsf_channel_note_off(f, ch, key); }
     void release() {
         if (bass >= 0) off(1, bass);
         for (int k : chordOn) off(2, k);
@@ -320,8 +391,10 @@ private:
                 if (m.isController() && m.getControllerNumber() == exprCC[p]) exprVal[p] = m.getControllerValue(), vmidi[p].addEvent(MidiMessage::controllerEvent(1, 11, m.getControllerValue()), 0);
                 else vmidi[p].addEvent(m, 0);
             }
-            if (font && m.isController()) tsf_channel_midi_control(font, 0, m.getControllerNumber(), m.getControllerValue());
-            else if (font && m.isPitchWheel()) tsf_channel_set_pitchwheel(font, 0, m.getPitchWheelValue());
+            for (auto& b : banks) {
+                if (m.isController()) tsf_channel_midi_control(b->hand, 0, m.getControllerNumber(), m.getControllerValue());
+                else if (m.isPitchWheel()) tsf_channel_set_pitchwheel(b->hand, 0, m.getPitchWheelValue());
+            }
         }
     }
     void detect() {
@@ -616,8 +689,9 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
             g.setColour(Colours::white.withAlpha(0.6f));
             for (double b = 0; b * o.ppb < getWidth(); b += barLen) g.fillRect((int) (b * o.ppb), 0, 1, getHeight());
             for (auto& n : o.sec().notes) {
+                if (n.track != o.track) continue;   // hanya not track yang dipilih
                 const auto r = rect(n); const float light = 0.45f + 0.55f * n.vel / 127.0f;   // makin pelan makin gelap
-                g.setColour((n.sel ? Colours::orange : Colour(0xff4cc9ff)).withMultipliedBrightness(light).withAlpha(n.track == o.track ? 1.0f : 0.25f)); g.fillRect(r);
+                g.setColour((n.sel ? Colours::orange : Colour(0xff4cc9ff)).withMultipliedBrightness(light)); g.fillRect(r);
             }
             g.setColour(Colours::white.withAlpha(0.2f)); g.fillRect(band);
             g.setColour(Colours::red); g.fillRect((int) (o.pos * o.ppb), 0, 2, getHeight());
@@ -874,9 +948,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         for (auto* c : std::initializer_list<Component*> { &s->name, &s->inst, &s->cta, &s->efx, &s->revK, &s->dlyK, &s->db, &s->solo, &s->mute }) s->addAndMakeVisible(c);
         s->name.setText("Track " + String(i + 1), dontSendNotification); s->name.setEditable(false, true); s->name.setJustificationType(Justification::centred);
         s->name.addMouseListener(this, false);
-        const auto p = e.presets();
-        for (int k = 0; k < p.size(); ++k) s->inst.addItem(p[k], k + 1);
-        for (int k = 0; k < vstPaths.size(); ++k) s->inst.addItem("VST: " + File(vstPaths[k]).getFileNameWithoutExtension(), 1000 + k);
+        fillInstruments(s->inst);
         s->inst.setTextWhenNothingSelected("Instrument"); s->inst.onChange = [this, i] { dropVst(i); vstState[i].clear(); setup(i); pick(i); };
         s->cta.addItem("Bypass", 1); s->cta.addItem("Inherit Chord", 2); s->cta.setSelectedId(i == 0 || i == 7 ? 1 : 2);
         s->efx.onClick = [this, i] { efxMenu(i); };
@@ -889,6 +961,18 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         s->vol.onValueChange = [this, s, i] { s->db.setText(String(roundToInt(s->vol.getValue())) + " dB", dontSendNotification); setup(i); };
         s->solo.setClickingTogglesState(true); s->mute.setClickingTogglesState(true);
     }
+    static int presetId(int k) { return k < 999 ? k + 1 : 100000 + k; }   // 1000..1999 dipakai VST
+    static bool isVstId(int id) { return id >= 1000 && id < 100000; }
+    void fillInstruments(ComboBox& box) {
+        const int id = box.getSelectedId();
+        box.clear(dontSendNotification);
+        const auto p = e.presets();
+        for (int k = 0; k < p.size(); ++k) box.addItem(p[k], presetId(k));
+        for (int k = 0; k < vstPaths.size(); ++k) box.addItem("VST: " + File(vstPaths[k]).getFileNameWithoutExtension(), 1000 + k);
+        box.setSelectedId(id, dontSendNotification);
+    }
+    void refreshInstruments() { for (auto* s : strips) fillInstruments(s->inst); }
+    StringArray trackNames() const { StringArray a; for (auto* s : strips) a.add(s->name.getText()); return a; }
     void layoutMixer() {
         for (int i = 0; i < strips.size(); ++i) strips[i]->setBounds(i * 214, 0, 210, 150);
         plus.setBounds(tracks * 214 + 4, 53, 44, 44); plus.setEnabled(tracks < maxTracks); mixer.setSize(tracks * 214 + 56, 150); pick(track);
@@ -909,7 +993,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         m.showMenuAsync(PopupMenu::Options().withTargetComponent(strips[i]->efx));
     }
     void applyFx(int i) {
-        if (!e.fx[i].t) e.cOff(i);
+        if (!e.fx[i].own) e.cOff(i);
         e.setFx(i, rev[i], dly[i], (float) strips[i]->revK.getValue() / 100.0f, (float) strips[i]->dlyK.getValue() / 100.0f); setup(i);
         strips[i]->efx.setButtonText(rev[i] && dly[i] ? "REVERB + DELAY" : rev[i] ? "REVERB" : dly[i] ? "DELAY" : "ADD EFX");
     }
@@ -927,10 +1011,10 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     }
     void setup(int i) {
         const int id = strips[i]->inst.getSelectedId();
-        if (id >= 1000 && id != tried[i]) {   // dimuat setelah menu tertutup, sekali saja
+        if (isVstId(id) && id != tried[i]) {   // dimuat setelah menu tertutup, sekali saja
             tried[i] = id; Component::SafePointer<StyleCreator> safe(this);
             MessageManager::callAsync([safe, i] { if (safe) safe->loadTrackVst(i); });
-        } else if (id < 1000 && tp[i]) dropVst(i);
+        } else if (! isVstId(id) && tp[i]) dropVst(i);
         e.cSetup(i, strips[i]->inst.getSelectedItemIndex(), (float) strips[i]->vol.getValue(), i == 0 || i == 7); }
     bool audible(int t) { bool any = false; for (auto* s : strips) any = any || s->solo.getToggleState(); return !strips[t]->mute.getToggleState() && (!any || strips[t]->solo.getToggleState()); }
     void blip(int key, int vel) {
@@ -1315,7 +1399,8 @@ struct Canvas : Component, private Timer {
 
     void loadSounds() {
         message = "Siap";
-        if (file("PCArrangerSF2.txt").existsAsFile()) loadFont(File(file("PCArrangerSF2.txt").loadFileAsString()));
+        StringArray fonts; fonts.addLines(file("PCArrangerSF2.txt").loadFileAsString());
+        for (auto& path : fonts) if (File::isAbsolutePath(path) && File(path).existsAsFile()) loadFont(File(path));
         preload();
     }
 
@@ -1370,7 +1455,7 @@ struct Canvas : Component, private Timer {
         const char* mx[] = { "Rhythm", "Bass", "Chord 1", "Chord 2", "Pad", "Phrase 1", "Phrase 2", "Drums" };
         for (int i = 0; i < 8; ++i) {
             const int t = mixOff + i;
-            g.drawText(t < 8 ? String(mx[t]) : "Track " + String(t + 1), 68 + i * 236, 589, 120, 20, Justification::centred);
+            g.drawText(t < styleTracks.size() ? styleTracks[t] : t < 8 ? String(mx[t]) : "Track " + String(t + 1), 68 + i * 236, 589, 120, 20, Justification::centred);
         }
         g.drawText("BANK MEMORIES", 1390, 374, 212, 28, Justification::centred);
     }
@@ -1406,6 +1491,7 @@ private:
     Slider* faders[3] {}; TextButton* partB[3] {}; 
     int inst[3] { -1, -1, -1 };
     String styleName, vstPath[3], partName[3];
+    StringArray styleTracks;   // nama track sesuai Style Creator
     VST3PluginFormat vst3;
     std::map<String, std::unique_ptr<AudioPluginInstance>> pool;
     std::unique_ptr<PluginWindow> editor[3];
@@ -1519,6 +1605,8 @@ private:
     void show(bool c) {
         creator = c; list.reset(); closeLearn();
         if (c && !maker) { maker = std::make_unique<StyleCreator>(e); addChildComponent(*maker); maker->setTopLeftPosition(0, 40); maker->onBack = [this] { show(false); }; }
+        if (maker && c) maker->refreshInstruments();
+        if (maker && !c) styleTracks = maker->trackNames();
         if (maker) { maker->setVisible(c); if (c) { e.stop(); maker->toFront(false); } }
         for (auto* w : pageA) w->setVisible(!c);
         for (auto* w : pageB) w->setVisible(c);
@@ -1539,7 +1627,7 @@ private:
     static File file(const String& n) { return File::getSpecialLocation(File::userApplicationDataDirectory).getChildFile(n); }
     void loadFont(const File& f) {
         const bool ok = e.load(f);
-        if (ok) { file("PCArrangerSF2.txt").replaceWithText(f.getFullPathName()); for (int p = 0; p < 3; ++p) setInstrument(p, inst[p]); }
+        if (ok) { file("PCArrangerSF2.txt").replaceWithText(e.fontPaths().joinIntoString("\n")); for (int p = 0; p < 3; ++p) setInstrument(p, inst[p]); }
         message = ok ? "SoundFont: " + f.getFileName() : String("Gagal memuat SoundFont");
     }
     // Penyimpanan default: Documents/V Arranger/Style dan Documents/V Arranger/Instrument
@@ -1609,10 +1697,14 @@ private:
     void pickStyle(int i) {
         const File f = styleFiles[i]; if (!f.existsAsFile()) return;
         styleSel = f; styleDir = f.getParentDirectory(); hue = i / 16.0f;
+        styleTracks.clear();
         if (f.hasFileExtension("pcstyle")) useStyle(f.getFileNameWithoutExtension());
         else {   // style dari Style Creator
             styleName.clear(); for (auto& v : e.drum) for (auto& r : v) for (auto& b : r) b = false; shown = -1;
-            if (const auto x = parseXML(f)) e.tempo = x->getIntAttribute("tempo", 110);
+            if (const auto x = parseXML(f)) {
+                e.tempo = x->getIntAttribute("tempo", 110);
+                for (auto* t : x->getChildWithTagNameIterator("TRACK")) styleTracks.add(t->getStringAttribute("name"));
+            }
             message = "Style: " + f.getFileNameWithoutExtension() + " (klik kanan untuk membuka)";
         }
         refreshStyles();
@@ -1652,6 +1744,10 @@ private:
         m.addItem("New Style", [this] { styleName.clear(); for (auto& v : e.drum) for (auto& r : v) for (auto& b : r) b = false; shown = -1; show(true); });
         m.addItem("Open Style...", [this] { choose(currentDir(), "*.pcstyle", false, [this](File f) { styleName.clear(); loadPattern(f); }); });
         m.addItem("Load SoundFont...", [this] { choose(instrumentDir(), "*.sf2", false, [this](File f) { loadFont(f); }); });
+        m.addItem("Hapus Semua SoundFont", [this] {
+            list.reset(); e.clearFonts(); file("PCArrangerSF2.txt").deleteFile();
+            for (int p = 0; p < 3; ++p) refresh(p);
+            message = "SoundFont dikosongkan, silakan Load SoundFont"; });
         m.showMenuAsync({});
     }
     void preview(Graphics& g) {
