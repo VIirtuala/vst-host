@@ -1596,6 +1596,37 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         if (end > length()) sec().bars = std::ceil(end / barLen() - 0.01);
         fit();
     }
+    void copySel() {
+        std::vector<CNote> picked; for (auto& n : sec().notes) if (n.sel) picked.push_back(n);
+        if (picked.empty()) return;
+        clip = std::move(picked);
+        SystemClipboard::copyTextToClipboard("V Arranger: not");   // menggantikan file yang disalin sebelumnya
+    }
+    // file .mid yang disalin di Explorer (Ctrl+C), atau alamat filenya berupa teks
+    static File midiOnClipboard() {
+        String text = SystemClipboard::getTextFromClipboard().trim();
+       #if JUCE_WINDOWS
+        if (text.isEmpty()) {
+            ChildProcess c;
+            if (c.start(StringArray { "powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
+                    "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Clipboard -Format FileDropList | ForEach-Object { $_.FullName }" })
+                && c.waitForProcessToFinish(5000)) text = c.readAllProcessOutput().trim();
+        }
+       #endif
+        text = text.upToFirstOccurrenceOf("\n", false, false).trim().unquoted();
+        if (!File::isAbsolutePath(text)) return {};
+        const File f(text);
+        return f.existsAsFile() && f.hasFileExtension("mid;midi") ? f : File();
+    }
+    void paste(double at) {
+        if (const File f = midiOnClipboard(); f.existsAsFile()) { importMidi(f, at); return; }
+        if (clip.empty()) return;
+        double first = 1.0e9, end = 0; for (auto& n : clip) first = jmin(first, n.start);
+        clearSel();
+        for (auto n : clip) { n.start += at - first; n.track = track; n.sel = true; end = jmax(end, n.start + n.len); sec().notes.push_back(n); }
+        if (end > length()) sec().bars = std::ceil(end / barLen() - 0.01);
+        fit(); grid.repaint();
+    }
     void deleteSel() {
         auto& v = sec().notes;
         grid.drawing = grid.hit = -1; grid.resizing = 0; grid.moving.clear();
@@ -1647,12 +1678,8 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         PopupMenu m, up, down, semi, trans; const double to = std::floor(at / snapLen()) * snapLen();
         bool any = false; for (auto& n : sec().notes) any = any || n.sel;
         m.addItem("Select All", [this] { for (auto& n : sec().notes) n.sel = n.track == track; grid.repaint(); });
-        m.addItem("Copy", any, false, [this] { clip.clear(); for (auto& n : sec().notes) if (n.sel) clip.push_back(n); });
-        m.addItem("Paste", !clip.empty(), false, [this, to] {
-            double first = 1.0e9; for (auto& n : clip) first = jmin(first, n.start);
-            clearSel();
-            for (auto n : clip) { n.start += to - first; n.track = track; n.sel = true; sec().notes.push_back(n); }
-            grid.repaint(); });
+        m.addItem("Copy", any, false, [this] { copySel(); });
+        m.addItem("Paste", [this, to] { paste(to); });
         m.addItem("Delete", any, false, [this] { deleteSel(); });
         for (int v = 1; v <= 12; ++v) { up.addItem(String(v), [this, v] { transpose(v); }); down.addItem(String(v), [this, v] { transpose(-v); }); }
         semi.addSubMenu("Up", up); semi.addSubMenu("Down", down); trans.addSubMenu("Semitone", semi);
@@ -1666,6 +1693,8 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     bool keyPressed(const KeyPress& k) override {   // tombol arah: geser not yang diblok
         const int c = k.getKeyCode();
         if (k == KeyPress('z', ModifierKeys::commandModifier, 0)) { undo(); return true; }
+        if (k == KeyPress('c', ModifierKeys::commandModifier, 0)) { copySel(); return true; }
+        if (k == KeyPress('v', ModifierKeys::commandModifier, 0)) { paste(pos); return true; }   // di garis merah
         if (c == KeyPress::spaceKey) { if (playing) stopPlay(); else tool[4].onClick(); return true; }
         if ((c == 'R' || c == 'r') && !k.getModifiers().isCommandDown() && !k.getModifiers().isAltDown()) { tool[3].setToggleState(!tool[3].getToggleState(), dontSendNotification); return true; }
         if (c == KeyPress::backspaceKey || c == KeyPress::deleteKey) { deleteSel(); return true; }
