@@ -19,7 +19,7 @@ public:
     MidiMessageCollector collector;
     MidiKeyboardState keys;
     std::atomic<int> split { 60 }, trans { 0 }, oct { 0 };
-    std::atomic<bool> playing { false }, acmp { true }, syncStart { true }, syncStop { false };
+    std::atomic<bool> playing { false }, acmp { false }, syncStart { true }, syncStop { false };
     std::atomic<int> section { MainA }, pending { -1 }, root { 0 }, type { 0 }, tempo { 110 };
     std::atomic<int> fingering { 0 }, bassNote { -1 };   // 0 = fingered, 1 = multi finger, 2 = fingered on bass
     void wake() { const ScopedLock l(lock); restoreLevel(); }
@@ -80,7 +80,7 @@ public:
     } head;
     struct Fx { bool own = false; Reverb rv; std::vector<float> d[2]; int p = 0; bool rev = false, dly = false; float revAmt = 0.5f, dlyAmt = 0.5f; } fx[22];
     double sampleRate() const { return rate; }
-    Fx vfx[3]; std::atomic<float> vfxAmt[3][2];   // reverb, delay untuk VST LEFT / RH 1 / RH 2
+    Fx vfx[3]; std::atomic<float> vfxAmt[3][3];   // reverb, delay untuk VST LEFT / RH 1 / RH 2
     AudioPluginInstance* tvst[22] {}; MidiBuffer tmidi[22]; float tgain[22] {};
     void setTrackVst(int t, AudioPluginInstance* v) {
         const int cc = v ? savedExpr(v->getPluginDescription().fileOrIdentifier, -1) : -1;
@@ -189,7 +189,7 @@ public:
         tsf_channel_set_presetindex(synth(ch), ch, index);
         tsf_channel_set_volume(synth(ch), ch, vol[ch]);
     }
-    Engine() { for (int p = 0; p < 3; ++p) { exprCC[p] = -1; exprVal[p] = 100; wire[p][0] = 0; wire[p][1] = 1; on[p] = p == 1; learning[p] = false; vfxAmt[p][0] = 0.0f; vfxAmt[p][1] = 0.0f; } std::fill(bend, bend + 22, 8192); resetPattern(); std::fill(sent, sent + 128, -1); }
+    Engine() { for (int p = 0; p < 3; ++p) { exprCC[p] = -1; exprVal[p] = 100; wire[p][0] = 0; wire[p][1] = 1; on[p] = p == 1; learning[p] = false; vfxAmt[p][0] = 0.0f; vfxAmt[p][1] = 0.0f; vfxAmt[p][2] = 0.0f; } std::fill(bend, bend + 22, 8192); resetPattern(); std::fill(sent, sent + 128, -1); }
     void setVolume(int ch, float db) {
         const ScopedLock l(lock);
         vol[ch] = db <= -26.0f ? 0.0f : Decibels::decibelsToGain(db);
@@ -677,19 +677,25 @@ struct PluginWindow : DocumentWindow {
     TextButton save { "SAVE" }, learn;
     struct Body : Component {
         std::unique_ptr<AudioProcessorEditor> ed; TextButton &b, &l; Wiring wiring;
-        std::atomic<float>* amt; Slider knob[2]; Label cap[2];
-        void sync() { if (amt) for (int i = 0; i < 2; ++i) if (!knob[i].isMouseButtonDown()) knob[i].setValue(amt[i] * 100.0f, dontSendNotification); }
+        std::atomic<float>* amt; Slider knob[2], level; Label cap[2], levelCap;
+        void sync() { if (amt && !level.isMouseButtonDown()) level.setValue(amt[2].load(), dontSendNotification); if (amt) for (int i = 0; i < 2; ++i) if (!knob[i].isMouseButtonDown()) knob[i].setValue(amt[i] * 100.0f, dontSendNotification); }
         Body(AudioProcessorEditor* a, TextButton& s, TextButton& t, std::atomic<int>* w, String n, bool swam, std::atomic<float>* f) : ed(a), b(s), l(t), wiring(w, n), amt(f) {
             if (amt) for (int i = 0; i < 2; ++i) {
                 knob[i].setSliderStyle(Slider::RotaryHorizontalVerticalDrag); knob[i].setRange(0, 100, 1); knob[i].setTextBoxStyle(Slider::TextBoxRight, false, 46, 22);
                 knob[i].onValueChange = [this, i] { amt[i] = (float) knob[i].getValue() / 100.0f; };
                 cap[i].setText(i == 0 ? "REVERB" : "DELAY", dontSendNotification); addAndMakeVisible(knob[i]); addAndMakeVisible(cap[i]); }
+            if (amt) {
+                level.setSliderStyle(Slider::RotaryHorizontalVerticalDrag); level.setRange(-26, 12, 1); level.setTextBoxStyle(Slider::TextBoxRight, false, 46, 22); level.setTextValueSuffix(" dB");
+                level.onValueChange = [this] { amt[2] = (float) level.getValue(); };
+                levelCap.setText("LEVEL", dontSendNotification); addAndMakeVisible(level); addAndMakeVisible(levelCap); }
             sync();
             addAndMakeVisible(*ed); addAndMakeVisible(b); addChildComponent(l); l.setVisible(swam); addAndMakeVisible(wiring); fit(); }
         void fit() { const bool bare = !b.isVisible(); wiring.setVisible(!bare);   // bare = jendela VST track
             const int fxH = amt && !bare ? 70 : 0;
             for (int i = 0; i < 2; ++i) { knob[i].setVisible(fxH > 0); cap[i].setVisible(fxH > 0); }
-            setSize(jmax(440, ed->getWidth()), ed->getHeight() + (bare ? 0 : 186) + fxH);
+            level.setVisible(fxH > 0); levelCap.setVisible(fxH > 0);
+            setSize(jmax(640, ed->getWidth()), ed->getHeight() + (bare ? 0 : 186) + fxH);
+            levelCap.setBounds(430, getHeight() - 215, 70, 60); level.setBounds(500, getHeight() - 215, 120, 60);
             for (int i = 0; i < 2; ++i) { cap[i].setBounds(10 + i * 210, getHeight() - 215, 70, 60); knob[i].setBounds(80 + i * 210, getHeight() - 215, 120, 60); } b.setBounds(0, 0, 110, 34); l.setBounds(114, 0, getWidth() - 114, 34);
             ed->setTopLeftPosition(0, bare ? 0 : 36); wiring.setBounds(0, getHeight() - 150, getWidth(), 150); }
         void childBoundsChanged(Component* c) override { if (c == ed.get()) fit(); }
@@ -1817,7 +1823,7 @@ struct Canvas : Component, private Timer {
     Canvas(Engine& en, AudioDeviceManager& d) : e(en), dm(d) {
         setSize(1900, 912);
         setWantsKeyboardFocus(true);
-        skinNo = jlimit(0, 1, file("PCASkin.txt").loadFileAsString().getIntValue());
+        skinNo = 1;   // hanya skin hitam
         loadMap(false); loadMap(true);
         page = false;
         btn("FILE", { 8, 2, 90, 34 }, [this] { fileMenu(); });
@@ -1838,6 +1844,9 @@ struct Canvas : Component, private Timer {
                 pickStyle(i); show(true); };
         }
         for (int i = 0; i < 3; ++i) faders[i] = fader({ 1566 + i * 111, 196, 104, 116 }, i == 0 ? 3 : i == 1 ? 0 : 4, 0);
+        for (int i = 0; i < 3; ++i) faders[i]->onValueChange = [this, i] {
+            const int ch[] = { 3, 0, 4 }; const float db = (float) faders[i]->getValue();
+            shownLevel[i] = db; e.vfxAmt[i][2] = db; e.setVolume(ch[i], db); };
         const char* parts3[] = { "LEFT", "RH 1", "RH 2" };
         for (int i = 0; i < 3; ++i) partB[i] = btn(parts3[i], { 1564 + i * 111, 316, 108, 44 }, [this, i] { if (!ModifierKeys::currentModifiers.isPopupMenu()) e.power(i, !e.on[i]); });
         for (int i = 0; i < 3; ++i) { partB[i]->getProperties().set("lamp", true); partB[i]->addMouseListener(this, false); partB[i]->setTriggeredOnMouseDown(true); }
@@ -1877,12 +1886,6 @@ struct Canvas : Component, private Timer {
         eqBtn = btn("EQ", { 496, 50, 68, 28 }, [this] { togglePop(eqPanel); });
         eqPanel.title = "EQ STYLE"; eqPanel.marks = { "60", "150", "400", "1K", "3.5K", "10K" };
         addChildComponent(eqPanel); eqPanel.setBounds(496, 82, 412, 204);
-        const char* skinNames[] = { "BIRU", "HITAM" };
-        for (int i = 0; i < 2; ++i) {
-            skinB[i] = btn(skinNames[i], { 1290 + i * 80, 50, 76, 28 }, [this, i] {
-                skinNo = i; file("PCASkin.txt").replaceWithText(String(i)); applySkin(); closePops(); });
-            skinB[i]->getProperties().set("skin", i);
-        }
         StringArray eqSaved; eqSaved.addLines(file("PCAEq6.txt").loadFileAsString());
         for (int i = 0; i < 6; ++i) {
             const float db = eqSaved[i].getFloatValue();
@@ -2081,7 +2084,7 @@ private:
     SplitKeys keyboard { e };
     TextButton* bankB[16] {}; Label* nameBox = nullptr; Label ghost; int current = 0;
     static constexpr int numBankSets = 32, numBars = 40, numActions = 47;
-    TextButton *resetT, *stopB, *panicB, *partsB[25] {}, *skinB[2] {};
+    TextButton *resetT, *stopB, *panicB, *partsB[25] {};
     Slider* eqF[6] {};
     std::unique_ptr<StyleCreator> maker;
     static constexpr int numTracks = 16;
@@ -2102,7 +2105,7 @@ private:
     std::unique_ptr<PluginWindow> editor[3];
     Image picture, artImage; String pictureFor { "?" }, shownName, artPath;
     std::unique_ptr<Viewport> list;
-    bool locked[3] {}, wasLearning[3] {}; float hue = 0.0f, bars[numBars] {};
+    float shownLevel[3] {}; bool locked[3] {}, wasLearning[3] {}; float hue = 0.0f, bars[numBars] {};
     OwnedArray<Component> widgets; Array<Component*> pageA, pageB;
     TextButton *padBtn[4] {}, *multiB = nullptr, *onBassB = nullptr;
     TextButton *acmp, *syncA, *syncB, *play, *saveB, *secBtn[5] {};
@@ -2113,7 +2116,6 @@ private:
     int shown = -1;
 
     void applySkin() {
-        for (int i = 0; i < 2; ++i) skinB[i]->setToggleState(i == skinNo, dontSendNotification);
         for (auto& row : grid) for (auto* t : row) if (t) for (int id : { ToggleButton::tickColourId, ToggleButton::tickDisabledColourId }) t->setColour(id, Colour(skin().ink));
         for (auto* w : widgets) if (auto* sl = dynamic_cast<Slider*>(w)) sl->setColour(Slider::backgroundColourId, Colour(skin().track));
         repaint();
@@ -2505,14 +2507,15 @@ private:
         e.wire[p][0] = has ? saved[1].getIntValue() : 0; e.wire[p][1] = has ? saved[2].getIntValue() : 1;
         e.exprVal[p] = has && saved[3].getIntValue() > 10 ? saved[3].getIntValue() : 100;
         for (int i = 0; i < 2; ++i) e.vfxAmt[p][i] = saved.size() >= 7 ? saved[5 + i].getFloatValue() : 0.0f;
-        use(p, v, path); unmute(p); message = "VST aktif: " + v->getName(); return true;
+        use(p, v, path); unmute(p);
+        if (saved.size() >= 8) e.vfxAmt[p][2] = saved[7].getFloatValue(); message = "VST aktif: " + v->getName(); return true;
     }
     void removeVst(int p) { use(p, nullptr, {}); }
     void editVst(int p) {
         if (!editor[p]) {
             editor[p] = std::make_unique<PluginWindow>(*e.vst[p], e.wire[p], e.vfxAmt[p]);
             editor[p]->save.onClick = [this, p] {
-                StringArray v { String(e.exprCC[p].load()), String(e.wire[p][0].load()), String(e.wire[p][1].load()), String(e.exprVal[p].load()), stateOf(*e.vst[p]), String(e.vfxAmt[p][0].load()), String(e.vfxAmt[p][1].load()) };
+                StringArray v { String(e.exprCC[p].load()), String(e.wire[p][0].load()), String(e.wire[p][1].load()), String(e.exprVal[p].load()), stateOf(*e.vst[p]), String(e.vfxAmt[p][0].load()), String(e.vfxAmt[p][1].load()), String(e.vfxAmt[p][2].load()) };
                 vstFile(vstPath[p]).replaceWithText(v.joinIntoString("\n"));
                 locked[p] = true; e.learning[p] = false; message = "VST tersimpan";
             };
@@ -2596,6 +2599,7 @@ private:
             v.add(String(e.exprCC[p].load())); v.add(String(e.wire[p][0].load())); v.add(String(e.wire[p][1].load())); v.add(String(e.exprVal[p].load()));
         }
         for (int p = 0; p < 3; ++p) for (int k = 0; k < 2; ++k) v.add(String(e.vfxAmt[p][k].load()));
+        for (int p = 0; p < 3; ++p) v.add(String(e.vfxAmt[p][2].load()));
         bankFile(i).replaceWithText(v.joinIntoString("\n"));
         preload();
         if (nameFile(i).loadFileAsString().isEmpty()) nameFile(i).replaceWithText(partName[1]);
@@ -2617,6 +2621,7 @@ private:
             setInstrument(p, v[p].getIntValue()); e.power(p, v[7 + p] == "1");
         }
         for (int p = 0; p < 3; ++p) for (int k = 0; k < 2; ++k) { const float a = v[28 + p * 2 + k].getFloatValue(); if (a != e.vfxAmt[p][k]) e.clearFx(p); e.vfxAmt[p][k] = a; }
+        if (v.size() >= 37) for (int p = 0; p < 3; ++p) e.vfxAmt[p][2] = v[34 + p].getFloatValue();
         e.split = v[4].getIntValue(); e.trans = v[5].getIntValue(); e.oct = v[6].getIntValue();
     }
     void choose(const File& start, const String& pattern, bool save, std::function<void(File)> done) {
@@ -2658,6 +2663,10 @@ private:
                 wasLearning[p] = false; const int cc = e.exprCC[p];
                 if (cc >= 0 && e.vst[p]) { const auto f = exprFile(vstPath[p]); f.getParentDirectory().createDirectory(); f.replaceWithText(String(cc)); locked[p] = true; e.relearn(e.vst[p]->getName(), cc); }
             }
+        }
+        for (int p = 0; p < 3; ++p) {   // level diubah dari jendela EDIT VST atau dari bank
+            const float db = e.vfxAmt[p][2];
+            if (db != shownLevel[p]) { shownLevel[p] = db; faders[p]->setValue(db, dontSendNotification); const int ch[] = { 3, 0, 4 }; e.setVolume(ch[p], db); }
         }
         for (int p = 0; p < 3; ++p) if (editor[p]) {
             const String cc = e.exprCC[p] < 0 ? String("-") : String(e.exprCC[p].load());
