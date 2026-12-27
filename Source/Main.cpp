@@ -439,7 +439,7 @@ private:
         if (m.isNoteOn()) {
             down.set(k);
             if (k < split) {
-                sent[k] = jlimit(0, 127, k + trans);
+                sent[k] = jlimit(0, 127, k + trans + 12 * oct);
                 auto low = m; low.setNoteNumber(sent[k]);
                 if (on[0]) part(0, 3, low); else if (!acmp && on[1]) part(1, 0, low);
                 if (acmp) { held.addIfNotAlreadyThere(k); detect(); }
@@ -2651,7 +2651,8 @@ private:
                 for (int n = 0; n < 16; ++n) grid[r][n]->setToggleState(e.drum[v][r][n], dontSendNotification);
         }
         spectrum();
-        if (isShowing() && Component::getCurrentlyFocusedComponent() == nullptr && Process::isForegroundProcess()
+        auto* focused = Component::getCurrentlyFocusedComponent();
+        if (isShowing() && (focused == nullptr || focused->isParentOf(this)) && Process::isForegroundProcess()
             && getPeer() != nullptr && getPeer()->isFocused()) grabKeyboardFocus();
         for (int code : e.takeHits()) {
             if (learnBox && learnMidi && waiting >= 0) { assign(true, waiting, code); waiting = -1; refreshLearn(); }
