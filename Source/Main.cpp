@@ -5,6 +5,11 @@
 #include <complex>
 using namespace juce;
 
+#if JUCE_WINDOWS   // untuk menutup aplikasi seketika (tanpa membongkar VST satu per satu)
+extern "C" __declspec(dllimport) void* __stdcall GetCurrentProcess();
+extern "C" __declspec(dllimport) int __stdcall TerminateProcess(void*, unsigned int);
+#endif
+
 enum Section { Intro, MainA, MainB, Fill, Ending };
 static const char* sectionNames[] = { "INTRO", "MAIN A", "MAIN B", "FILL", "ENDING" };
 static const int drumNotes[] = { 36, 38, 42 };     // kick, snare, hi-hat
@@ -13,6 +18,23 @@ static File exprFile(const String& path) {
     return File::getSpecialLocation(File::userDocumentsDirectory).getChildFile("V Arranger/Instrument/PCAExpr" + String::toHexString(path.hashCode64()) + ".txt");
 }
 static int savedExpr(const String& path, int fallback) { const auto f = exprFile(path); return f.existsAsFile() ? f.loadFileAsString().getIntValue() : fallback; }
+
+// Info VST disimpan ke file supaya plugin tidak perlu dipindai ulang tiap aplikasi dibuka
+static File descFile(const String& path) { return exprFile(path).getSiblingFile("PCADesc" + String::toHexString(path.hashCode64()) + ".xml"); }
+static bool describe(VST3PluginFormat& vst3, const String& path, PluginDescription& out) {
+    const String stamp(File(path).getLastModificationTime().toMilliseconds());
+    if (auto x = parseXML(descFile(path)))
+        if (x->getStringAttribute("stamp") == stamp)
+            if (auto* c = x->getFirstChildElement()) if (out.loadFromXml(*c)) return true;
+    OwnedArray<PluginDescription> found; vst3.findAllTypesForFile(found, path);
+    for (auto* d : found) if (d->isInstrument) {
+        out = *d;
+        XmlElement x("VST"); x.setAttribute("stamp", stamp); x.addChildElement(d->createXml().release());
+        descFile(path).getParentDirectory().createDirectory(); x.writeTo(descFile(path));
+        return true;
+    }
+    return false;
+}
 
 class Engine : public AudioIODeviceCallback {
 public:
@@ -58,6 +80,13 @@ public:
         vmidi[p].addEvent(MidiMessage::allNotesOff(1), 0);
     }
     bool swam[3] {}, tSwam[22] {}; int tCC[22] {}, tVal[22] {};
+    bool moved[3] {}, fresh[3] {}; int kick[3] {};   // moved: fader sudah digerakkan; kick: sisa waktu "membangunkan" expression
+    // Kirim expression dengan nilai yang berubah, supaya SWAM membacanya walau fader belum disentuh
+    void nudge(int p) {
+        const int v = exprVal[p];
+        vmidi[p].addEvent(MidiMessage::controllerEvent(1, 11, jmax(0, v - 1)), 0);
+        vmidi[p].addEvent(MidiMessage::controllerEvent(1, 11, v), 1);
+    }
     void resetExpr() { const ScopedLock l(lock); for (auto& v : tVal) v = 100; }
     void relearn(const String& name, int cc) { const ScopedLock l(lock); for (int t = 0; t < 22; ++t) if (tvst[t] && tvst[t]->getName() == name) tCC[t] = cc; }
     void clearFx(int p) { const ScopedLock l(lock); auto& f = vfx[p]; f.rv.reset(); for (auto& d : f.d) std::fill(d.begin(), d.end(), 0.0f); f.p = 0; }
@@ -67,6 +96,7 @@ public:
         if (v && (v->getSampleRate() != rate || v->getBlockSize() < block)) v->prepareToPlay(rate, block);
         const ScopedLock l(lock); vst[p] = v; vmidi[p].clear(); quiet(p);
         if (v && exprCC[p] >= 0) vmidi[p].addEvent(MidiMessage::controllerEvent(1, 11, exprVal[p]), 0);
+        kick[p] = v ? (int) (rate * 6.0) : 0; fresh[p] = v != nullptr;   // diulang selama 6 detik
     }
     // Style Creator: tiap track memakai channel 10 ke atas (track 16 = metronome)
     std::atomic<int> creatorTrack { -1 };
@@ -167,7 +197,7 @@ public:
         if (!b) { quiet(p); if (auto* f = synth(ch[p])) tsf_channel_note_off_all(f, ch[p]); }
     }
     void part(int p, int ch, const MidiMessage& m) {
-        if (vst[p]) { auto c = m; c.setChannel(1); if (m.isNoteOn() && (swam[p] || exprCC[p] >= 0)) vmidi[p].addEvent(MidiMessage::controllerEvent(1, 11, exprVal[p].load()), 0); vmidi[p].addEvent(c, 0); if (m.isNoteOn()) energy[m.getNoteNumber() % 12] = m.getFloatVelocity(); }
+        if (vst[p]) { auto c = m; c.setChannel(1); if (m.isNoteOn() && (swam[p] || exprCC[p] >= 0)) vmidi[p].addEvent(MidiMessage::controllerEvent(1, 11, exprVal[p].load()), 0); vmidi[p].addEvent(c, 0); if (m.isNoteOn() && fresh[p]) { fresh[p] = false; kick[p] = (int) rate; } if (m.isNoteOn()) energy[m.getNoteNumber() % 12] = m.getFloatVelocity(); }
         else note(ch, m.getNoteNumber(), m.getFloatVelocity());
     }
     // Daftar preset gabungan: SoundFont pertama dulu, lalu yang ditambahkan (nomor lama tidak bergeser)
@@ -311,6 +341,11 @@ public:
             if (vst[p]) {
                 vbuf.setSize(jmax(2, vst[p]->getTotalNumInputChannels(), vst[p]->getTotalNumOutputChannels()), n, false, false, true);
                 vbuf.clear();
+                if (kick[p] > 0 && (swam[p] || exprCC[p] >= 0)) {
+                    const int half = jmax(1, (int) (rate * 0.5)), before = kick[p];
+                    kick[p] = jmax(0, before - n);
+                    if (before / half != kick[p] / half) nudge(p);
+                }
                 vst[p]->processBlock(vbuf, vmidi[p]);
                 auto& f = vfx[p]; const float ra = vfxAmt[p][0]; f.dlyAmt = vfxAmt[p][1]; f.rev = ra > 0; f.dly = f.dlyAmt > 0;
                 Reverb::Parameters rp; rp.dryLevel = 0.5f; rp.wetLevel = 0.4f * ra; f.rv.setParameters(rp);
@@ -466,7 +501,7 @@ private:
         } else {
             for (int p = 0; p < 3; ++p) {
                 if (m.isController() && learning[p]) { exprCC[p] = m.getControllerNumber(); learning[p] = false; }
-                if (m.isController() && m.getControllerNumber() == exprCC[p]) exprVal[p] = m.getControllerValue(), vmidi[p].addEvent(MidiMessage::controllerEvent(1, 11, m.getControllerValue()), 0);
+                if (m.isController() && m.getControllerNumber() == exprCC[p]) exprVal[p] = m.getControllerValue(), moved[p] = moved[p] || m.getControllerValue() > 10, vmidi[p].addEvent(MidiMessage::controllerEvent(1, 11, m.getControllerValue()), 0);
                 else { auto c = m; c.setChannel(1); vmidi[p].addEvent(c, 0); }
             }
             if (m.isPitchWheel()) { bend[17] = m.getPitchWheelValue(); applyPitch(17, 0); }
@@ -1405,8 +1440,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     }
     std::unique_ptr<AudioPluginInstance> createVst(const String& path, const String& state, String& error) {
         if (descs.count(path) == 0) {
-            OwnedArray<PluginDescription> found; vst3.findAllTypesForFile(found, path);
-            for (auto* d : found) if (d->isInstrument) { descs[path] = *d; break; }
+            PluginDescription d; if (describe(vst3, path, d)) descs[path] = d;
         }
         if (descs.count(path) == 0) return nullptr;
         AudioPluginFormatManager fm; fm.addFormat(new VST3PluginFormat());
@@ -2000,9 +2034,9 @@ struct Canvas : Component, private Timer {
         message = "Siap";
         StringArray fonts; fonts.addLines(file("PCArrangerSF2.txt").loadFileAsString());
         for (auto& path : fonts) if (File::isAbsolutePath(path) && File(path).existsAsFile()) loadFont(File(path));
-        preload();
         ensureMaker(); maker->report = [this](const String& m) { message = m; };
-        maker->preloadStyles(home().getChildFile("Style"));
+        restoreSession();   // yang terakhir dipakai dulu
+        warmBanks();        // sisanya menyusul
     }
 
     void mouseDown(const MouseEvent& ev) override {
@@ -2080,6 +2114,10 @@ struct Canvas : Component, private Timer {
         return false;
     }
 
+    void saveAll() {
+        warmer.stopTimer(); saveSession();
+        if (maker) { maker->warm.stopTimer(); maker->autosave.stopTimer(); maker->padStop(); maker->grabAll(); maker->autoSave(); }
+    }
 private:
     SplitKeys keyboard { e };
     TextButton* bankB[16] {}; Label* nameBox = nullptr; Label ghost; int current = 0;
@@ -2102,6 +2140,9 @@ private:
     StringArray styleTracks;   // nama track sesuai Style Creator
     VST3PluginFormat vst3;
     std::map<String, std::unique_ptr<AudioPluginInstance>> pool;
+    struct PartVst { int p; String path, state; };
+    std::vector<PartVst> warmList; size_t warmPos = 0; StyleCreator::Ticker warmer;
+    int lastBank = -1; bool restoring = false;
     std::unique_ptr<PluginWindow> editor[3];
     Image picture, artImage; String pictureFor { "?" }, shownName, artPath;
     std::unique_ptr<Viewport> list;
@@ -2477,19 +2518,21 @@ private:
     AudioPluginInstance* fetch(int p, const String& path, const String& state) {
         const String key = keyOf(p, path, state);
         if (pool.count(key)) return pool[key].get();
-        OwnedArray<PluginDescription> found; vst3.findAllTypesForFile(found, path);
         AudioPluginFormatManager fm; fm.addFormat(new VST3PluginFormat());
         String error = "bukan VST3 instrumen";
-        for (auto* d : found) if (d->isInstrument)
-            if (auto v = fm.createPluginInstance(*d, 44100, e.block, error)) {
+        PluginDescription d;
+        if (describe(vst3, path, d)) {
+            if (auto v = fm.createPluginInstance(d, e.sampleRate(), e.block, error)) {
                 MemoryBlock m; if (state.isNotEmpty() && m.fromBase64Encoding(state)) v->setStateInformation(m.getData(), (int) m.getSize());
-                v->prepareToPlay(44100, e.block);
+                v->prepareToPlay(e.sampleRate(), e.block);
                 return (pool[key] = std::move(v)).get();
             }
+            descFile(path).deleteFile();
+        }
         message = "Gagal memuat VST: " + error; return nullptr;
     }
     void use(int p, AudioPluginInstance* v, const String& path) {
-        editor[p].reset(); e.learning[p] = false; vstPath[p] = v ? path : String(); e.setVst(p, v); refresh(p);
+        editor[p].reset(); e.learning[p] = false; vstPath[p] = v ? path : String(); e.setVst(p, v); refresh(p); saveSession();
     }
     void preload() {
         for (int i = 0; i < 16; ++i) {
@@ -2505,12 +2548,49 @@ private:
         locked[p] = has;
         e.exprCC[p] = savedExpr(path, has ? saved[0].getIntValue() : -1); locked[p] = e.exprCC[p] >= 0;
         e.wire[p][0] = has ? saved[1].getIntValue() : 0; e.wire[p][1] = has ? saved[2].getIntValue() : 1;
-        e.exprVal[p] = has && saved[3].getIntValue() > 10 ? saved[3].getIntValue() : 100;
+        if (!e.moved[p]) e.exprVal[p] = 100;   // langsung bersuara; setelah itu ikut fader
         for (int i = 0; i < 2; ++i) e.vfxAmt[p][i] = saved.size() >= 7 ? saved[5 + i].getFloatValue() : 0.0f;
-        use(p, v, path); unmute(p);
+        lastBank = -1; use(p, v, path); unmute(p); saveSession();
         if (saved.size() >= 8) e.vfxAmt[p][2] = saved[7].getFloatValue(); message = "VST aktif: " + v->getName(); return true;
     }
-    void removeVst(int p) { use(p, nullptr, {}); }
+    // ---- sesi terakhir: dipasang lagi saat aplikasi dibuka ----
+    void saveSession() {
+        if (restoring) return;
+        StringArray v { String(lastBank), String(bankSet) };
+        for (int p = 0; p < 3; ++p) { v.add(vstPath[p]); v.add(e.on[p] ? "1" : "0"); }
+        keep("PCASession.txt").replaceWithText(v.joinIntoString("\n"));
+    }
+    void restoreSession() {
+        StringArray v; v.addLines(keep("PCASession.txt").loadFileAsString());
+        if (v.size() < 8) return;
+        restoring = true;
+        const int b = v[0].getIntValue();
+        if (isPositiveAndBelow(b, 16) && v[1].getIntValue() == bankSet) { select(b); bank(b); }
+        else for (int p = 0; p < 3; ++p) if (v[2 + p * 2].isNotEmpty() && File(v[2 + p * 2]).exists()) {
+            if (loadVst(p, v[2 + p * 2])) e.power(p, v[3 + p * 2] == "1");
+        }
+        restoring = false; saveSession();
+    }
+    // VST bank lain dimuat satu per satu di belakang, supaya aplikasi sudah bisa dimainkan
+    void warmBanks() {
+        warmList.clear(); warmPos = 0;
+        for (int i = 0; i < 16; ++i) {
+            StringArray v; v.addLines(bankFile(i).loadFileAsString());
+            if (v.size() >= 28) for (int p = 0; p < 3; ++p) if (v[10 + p * 6].isNotEmpty()) warmList.push_back({ p, v[10 + p * 6], v[11 + p * 6] });
+        }
+        warmer.f = [this] {
+            while (warmPos < warmList.size() && pool.count(keyOf(warmList[warmPos].p, warmList[warmPos].path, warmList[warmPos].state))) ++warmPos;
+            if (warmPos < warmList.size()) {
+                const auto& w = warmList[warmPos++];
+                message = "Sudah bisa dimainkan. Memuat bank lain: " + File(w.path).getFileNameWithoutExtension();
+                fetch(w.p, w.path, w.state); return;
+            }
+            warmer.stopTimer(); message = "Siap";
+            maker->preloadStyles(home().getChildFile("Style"));
+        };
+        warmer.startTimer(400);
+    }
+    void removeVst(int p) { lastBank = -1; use(p, nullptr, {}); }
     void editVst(int p) {
         if (!editor[p]) {
             editor[p] = std::make_unique<PluginWindow>(*e.vst[p], e.wire[p], e.vfxAmt[p]);
@@ -2610,11 +2690,14 @@ private:
         if (saving) { store(i); return; }
         StringArray v; v.addLines(bankFile(i).loadFileAsString());
         if (v.size() < 28) { message = "Bank kosong"; return; }
+        lastBank = i;   // diingat untuk sesi berikutnya
         for (int p = 0; p < 3; ++p) {
             const int at = 10 + p * 6;
+            const int live = e.moved[p] ? e.exprVal[p].load() : -1;
             e.exprCC[p] = v[at + 2].getIntValue(); e.wire[p][0] = v[at + 3].getIntValue(); e.wire[p][1] = v[at + 4].getIntValue(); e.exprVal[p] = v[at + 5].getIntValue();
             if (v[at].isNotEmpty()) e.exprCC[p] = savedExpr(v[at], e.exprCC[p].load());
-            if (e.exprVal[p] <= 10) e.exprVal[p] = 100;
+            if (!e.moved[p]) e.exprVal[p] = 100;   // langsung bersuara tanpa angkat fader
+            else if (live >= 0) e.exprVal[p] = live;   // fader sudah dipakai: ikut posisinya
             locked[p] = e.exprCC[p] >= 0;
             auto* next = v[at].isEmpty() ? nullptr : fetch(p, v[at], v[at + 1]);
             if (next != e.vst[p]) use(p, next, v[at]);
@@ -2623,6 +2706,7 @@ private:
         for (int p = 0; p < 3; ++p) for (int k = 0; k < 2; ++k) { const float a = v[28 + p * 2 + k].getFloatValue(); if (a != e.vfxAmt[p][k]) e.clearFx(p); e.vfxAmt[p][k] = a; }
         if (v.size() >= 37) for (int p = 0; p < 3; ++p) e.vfxAmt[p][2] = v[34 + p].getFloatValue();
         e.split = v[4].getIntValue(); e.trans = v[5].getIntValue(); e.oct = v[6].getIntValue();
+        saveSession();
     }
     void choose(const File& start, const String& pattern, bool save, std::function<void(File)> done) {
         chooser = std::make_unique<FileChooser>("Pilih file", start, pattern);
@@ -2703,6 +2787,12 @@ public:
         dm.removeAudioCallback(&e); dm.removeMidiInputDeviceCallback({}, &e.collector);
         canvas.reset(); setLookAndFeel(nullptr);
     }
+    void saveAll() {   // simpan semua sebelum aplikasi ditutup
+        if (auto xml = dm.createStateXml()) xml->writeTo(settings());
+        dm.removeAudioCallback(&e); dm.removeMidiInputDeviceCallback({}, &e.collector);
+        dm.closeAudioDevice();
+        canvas->saveAll();
+    }
     void resized() override { canvas->setTransform(AffineTransform::scale(getWidth() / 1900.0f, getHeight() / 912.0f)); }
 private:
     void startSound() {
@@ -2779,6 +2869,15 @@ struct App : JUCEApplication {
         if (auto* peer = w->getPeer()) peer->setIcon(appIcon());
         makeShortcut();
     }
-    void shutdown() override { w.reset(); }
+    void shutdown() override {
+       #if JUCE_WINDOWS
+        if (w) {
+            for (int i = TopLevelWindow::getNumTopLevelWindows(); --i >= 0;) if (auto* t = TopLevelWindow::getTopLevelWindow(i)) t->setVisible(false);
+            if (auto* m = dynamic_cast<Main*>(w->getContentComponent())) m->saveAll();
+            TerminateProcess(GetCurrentProcess(), 0);   // Windows membebaskan memori sendiri, jauh lebih cepat
+        }
+       #endif
+        w.reset();
+    }
 };
 START_JUCE_APPLICATION(App)
