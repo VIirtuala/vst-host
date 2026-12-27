@@ -991,7 +991,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
                     o.editMenu(from.x / o.ppb);
                 } else if (!adding) {
                     if (o.drawMode) { if (hit >= 0 && hit < (int) v.size()) { v.erase(v.begin() + hit); o.silence(); } }
-                    else { o.clearSel(); if (hit >= 0) v[hit].sel = true; else o.seek(from.x / o.ppb); }   // klik kosong: pilih bar awal play
+                    else { o.clearSel(); if (hit >= 0) v[hit].sel = true; else o.seek(from.x / o.ppb); }   // klik kosong: pilih posisi awal play
                 }
             }
             hit = -1; repaint();
@@ -1601,9 +1601,9 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         grid.drawing = grid.hit = -1; grid.resizing = 0; grid.moving.clear();
         v.erase(std::remove_if(v.begin(), v.end(), [](const CNote& n) { return n.sel; }), v.end()); silence(); grid.repaint();
     }
-    void seek(double beat) {   // loncat ke awal bar yang diklik
-        const int bars = jmax(1, (int) std::ceil(length() / barLen() - 0.001));
-        const double p = jlimit(0, bars - 1, (int) (beat / barLen())) * barLen();
+    void seek(double beat) {   // loncat ke garis grid yang diklik
+        const double q = snapLen();
+        const double p = jlimit(0.0, jmax(0.0, length() - q), std::floor(beat / q) * q);
         if (playing) { silence(); recording.clear(); advance(p - 0.001, p + 0.0001); e.head.ppq = p; }
         pos = p; grid.repaint(); ruler.repaint();
     }
@@ -1667,6 +1667,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         const int c = k.getKeyCode();
         if (k == KeyPress('z', ModifierKeys::commandModifier, 0)) { undo(); return true; }
         if (c == KeyPress::spaceKey) { if (playing) stopPlay(); else tool[4].onClick(); return true; }
+        if ((c == 'R' || c == 'r') && !k.getModifiers().isCommandDown() && !k.getModifiers().isAltDown()) { tool[3].setToggleState(!tool[3].getToggleState(), dontSendNotification); return true; }
         if (c == KeyPress::backspaceKey || c == KeyPress::deleteKey) { deleteSel(); return true; }
         const int dx = c == KeyPress::leftKey ? -1 : c == KeyPress::rightKey ? 1 : 0;
         int dy = c == KeyPress::upKey ? 1 : c == KeyPress::downKey ? -1 : 0;
@@ -2002,6 +2003,10 @@ struct Canvas : Component, private Timer {
             b->onClick = [this, s, i] { if (isLive()) maker->liveSelect(i); else if (s < 0) soon(); else if (e.playing) e.pending = s; else e.section = s; };
             if (s >= 0) secBtn[s] = b;
         }
+        btn("EDIT", { 1564, 169, 58, 21 }, [this] {   // ganti / hapus gambar preview
+            const String keepName = shownName;
+            pictureMenu(shownName.isNotEmpty() ? shownName : partName[1]);
+            shownName = keepName; });
         page = true;
         btn("< MAIN", { 8, 2, 170, 34 }, [this] { show(false); });
         btn("Buka Style", { 16, 50, 180, 40 }, [this] { choose(currentDir(), "*.pcstyle", false, [this](File f) {
@@ -2121,7 +2126,7 @@ struct Canvas : Component, private Timer {
 private:
     SplitKeys keyboard { e };
     TextButton* bankB[16] {}; Label* nameBox = nullptr; Label ghost; int current = 0;
-    static constexpr int numBankSets = 32, numBars = 40, numActions = 47;
+    static constexpr int numBankSets = 32, numBars = 40, numActions = 50;
     TextButton *resetT, *stopB, *panicB, *partsB[25] {};
     Slider* eqF[6] {};
     std::unique_ptr<StyleCreator> maker;
@@ -2167,14 +2172,20 @@ private:
         const char* n[] = { "Tempo -", "Tempo +", "Intro 1", "Intro 2", "Intro 3", "Intro 4", "Intro 5", "Intro 6",
             "Variation 1", "Variation 2", "Variation 3", "Variation 4", "Variation 5", "Variation 6", "Variation 7", "Variation 8",
             "Fill In 1", "Fill In 2", "Fill In 3", "Fill In 4", "Break", "Ending 1", "Ending 2", "Ending 3",
-            "Sync Start", "Sync Stop", "Start", "Reset Tempo", "ACMP", "Stop", "MIDI Panic" };
+            "Sync Start", "Sync Stop", "Start", "Reset Tempo", "ACMP", "Stop", "MIDI Panic", "Intro 7", "Intro 8", "Mute Track 1" };
         return n[a - 16];
     }
     void perform(int a) {
         if (a < 16) { select(a); bank(a); return; }
         if (a < 18) { e.tempo = jlimit(40, 240, e.tempo + (a == 16 ? -1 : 1)); return; }
+        if (a == 49) {   // tekan: mute, tekan lagi: nyala
+            if (muteB[0]->onClick) muteB[0]->onClick();
+            if (maker && isLive() && muteB[0]->getToggleState()) e.cOff(0);   // not yang sedang bunyi ikut diam
+            return;
+        }
         TextButton* target = nullptr;
-        if (a < 24) target = partsB[a - 18];                  // Intro 1-6
+        if (a == 47 || a == 48) target = partsB[a - 41];      // Intro 7-8
+        else if (a < 24) target = partsB[a - 18];                  // Intro 1-6
         else if (a < 37) target = partsB[8 + a - 24];         // Var 1-8, Fill 1-4, Break
         else if (a < 40) target = partsB[21 + a - 37];        // Ending 1-3
         else { TextButton* t[] = { syncA, syncB, play, resetT, acmp, stopB, panicB }; target = t[a - 40]; }
@@ -2200,10 +2211,11 @@ private:
         const int type = (code >> 8) & 0xf0, ch = ((code >> 8) & 0x0f) + 1;
         return String(type == 0x90 ? "Note " : type == 0xb0 ? "CC " : "PC ") + String(code & 0xff) + " (ch " + String(ch) + ")";
     }
+    // urutan tampilan: Intro 7 dan 8 diletakkan setelah Intro 6
+    static int learnAction(bool midi, int i) { return !midi ? i : i < 6 ? 18 + i : i < 8 ? 41 + i : i < 31 ? 16 + i : 49; }
     void refreshLearn() {
-        const int first = learnMidi ? 18 : 0;
         for (int i = 0; i < learnButtons.size() - 2; ++i) {
-            const int a = first + i;
+            const int a = learnAction(learnMidi, i);
             learnButtons[i]->setButtonText(actionName(a) + "\n" + (a == waiting ? String(learnMidi ? "tekan di controller..." : "tekan tombol...") : codeName(learnMidi, (learnMidi ? midiMap : pcMap)[a])));
             learnButtons[i]->setToggleState(a == waiting, dontSendNotification);
         }
@@ -2215,7 +2227,7 @@ private:
         closeLearn(); list.reset(); closePops();
         if (same) return;
         learnMidi = midi;
-        const int first = midi ? 18 : 0, count = midi ? numActions - 18 : 18, rows = (count + 5) / 6;
+        const int count = midi ? numActions - 18 : 18, rows = (count + 5) / 6;
         learnBox = std::make_unique<LearnBox>();
         learnBox->title = midi ? "MIDI LEARN  (klik kanan = hapus)" : "PC LEARN  (klik kanan = hapus)";
         addAndMakeVisible(*learnBox);
@@ -2224,11 +2236,11 @@ private:
             auto* b = learnButtons.add(new TextButton(text)); b->setWantsKeyboardFocus(false); b->setMouseClickGrabsKeyboardFocus(false);
             learnBox->addAndMakeVisible(b); b->setBounds(r); return b;
         };
-        for (int i = 0; i < count; ++i) make({}, { 12 + (i % 6) * 157, 48 + (i / 6) * 62, 152, 58 })->onClick = [this, a = first + i] {
+        for (int i = 0; i < count; ++i) make({}, { 12 + (i % 6) * 157, 48 + (i / 6) * 62, 152, 58 })->onClick = [this, a = learnAction(midi, i)] {
             if (ModifierKeys::currentModifiers.isPopupMenu()) { assign(learnMidi, a, 0); waiting = -1; }
             else waiting = waiting == a ? -1 : a;
             grabKeyboardFocus(); refreshLearn(); };
-        make("HAPUS SEMUA", { 690, 8, 140, 34 })->onClick = [this, first, count] { for (int i = 0; i < count; ++i) assign(learnMidi, first + i, 0); waiting = -1; refreshLearn(); };
+        make("HAPUS SEMUA", { 690, 8, 140, 34 })->onClick = [this, count] { for (int i = 0; i < count; ++i) assign(learnMidi, learnAction(learnMidi, i), 0); waiting = -1; refreshLearn(); };
         make("TUTUP", { 838, 8, 110, 34 })->onClick = [this] {
             Component::SafePointer<Canvas> safe(this);   // ditutup setelah klik selesai diproses
             MessageManager::callAsync([safe] { if (auto* canvas = safe.getComponent()) canvas->closeLearn(); });
@@ -2438,7 +2450,7 @@ private:
             { Graphics::ScopedSaveState save(g); Path clip; clip.addRoundedRectangle(1562.0f, 50.0f, 330.0f, 142.0f, 6.0f); g.reduceClipRegion(clip);
               g.drawImage(picture, Rectangle<float>(1562.0f, 50.0f, 330.0f, 142.0f), RectanglePlacement::fillDestination); }
             g.setColour(Colours::black.withAlpha(0.55f)); g.fillRect(1562, 168, 330, 22);
-            g.setColour(Colours::white); g.drawText(title, 1566, 167, 322, 24, Justification::centred);
+            g.setColour(Colours::white); g.drawText(title, 1626, 167, 262, 24, Justification::centred);
             return;
         }
         Path p;
@@ -2454,7 +2466,7 @@ private:
         g.setGradientFill(ColourGradient(Colour(0xfffff0b0), 1672, 62, Colour(0xff9a5a10), 1782, 160, false));
         g.fillPath(p, t);
         if (keys) for (int i = 0; i < 14; ++i) { g.setColour(Colours::white); Path k; k.addRectangle(14 + i * 17.0f, 110, 15, 52); g.fillPath(k, t); }
-        g.setColour(Colours::white); g.drawText(title, 1566, 166, 322, 24, Justification::centred);
+        g.setColour(Colours::white); g.drawText(title, 1626, 166, 262, 24, Justification::centred);
     }
     void refresh(int p) {
         const char* label[] = { "LEFT", "RH 1", "RH 2" };
