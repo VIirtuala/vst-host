@@ -8,6 +8,13 @@ using namespace juce;
 #if JUCE_WINDOWS   // untuk menutup aplikasi seketika (tanpa membongkar VST satu per satu)
 extern "C" __declspec(dllimport) void* __stdcall GetCurrentProcess();
 extern "C" __declspec(dllimport) int __stdcall TerminateProcess(void*, unsigned int);
+extern "C" __declspec(dllimport) int __stdcall OpenClipboard(void*);
+extern "C" __declspec(dllimport) int __stdcall CloseClipboard();
+extern "C" __declspec(dllimport) unsigned int __stdcall EnumClipboardFormats(unsigned int);
+extern "C" __declspec(dllimport) void* __stdcall GetClipboardData(unsigned int);
+extern "C" __declspec(dllimport) void* __stdcall GlobalLock(void*);
+extern "C" __declspec(dllimport) int __stdcall GlobalUnlock(void*);
+extern "C" __declspec(dllimport) size_t __stdcall GlobalSize(void*);
 #endif
 
 enum Section { Intro, MainA, MainB, Fill, Ending };
@@ -1145,6 +1152,116 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
             g.setColour(Colours::red); g.fillRect((int) (o.pos * o.ppb) - x0 - 3, 0, 8, getHeight() / 2);
         }
     };
+    // ---- SEMUA TRACK: baris = track, kolom = section (Intro 1 s/d End 4) ----
+    struct Overview : Component, FileDragAndDropTarget {
+        StyleCreator& o; Point<int> a, b;   // x = section, y = track (sudut blok)
+        struct Cell { double bars; std::vector<CNote> notes; std::vector<CEvent> events; };
+        std::vector<Cell> block; int bw = 0, bh = 0;
+        static constexpr int left = 100, top = 26;
+        Overview(StyleCreator& s) : o(s) {}
+        float cw() const { return (getWidth() - left) / (float) numSec; }
+        float rh() const { return (getHeight() - top) / (float) o.tracks; }
+        Point<int> cellAt(int x, int y) const { return { jlimit(0, numSec - 1, (int) ((x - left) / cw())), jlimit(0, o.tracks - 1, (int) ((y - top) / rh())) }; }
+        Rectangle<int> sel() const { return { jmin(a.x, b.x), jmin(a.y, b.y), std::abs(a.x - b.x) + 1, std::abs(a.y - b.y) + 1 }; }
+        void paint(Graphics& g) override {
+            g.fillAll(Colour(0xff1b1e27)); g.setFont(FontOptions(13.0f, Font::bold));
+            for (int c = 0; c < numSec; ++c) {
+                const float x = left + c * cw();
+                g.setColour(Colour(0xffc04b4b)); g.fillRect(x + 1, 1.0f, cw() - 2, top - 3.0f);
+                g.setColour(Colours::white); g.drawText(secName(c), (int) x, 0, (int) cw(), top - 2, Justification::centred);
+            }
+            for (int t = 0; t < o.tracks; ++t) {
+                const float y = top + t * rh();
+                g.setColour(Colours::white); g.drawText(o.strips[t]->name.getText(), 4, (int) y, left - 8, (int) rh(), Justification::centredLeft);
+                for (int c = 0; c < numSec; ++c) {
+                    const Rectangle<float> r(left + c * cw() + 1, y + 1, cw() - 2, rh() - 2);
+                    const bool on = sel().contains(c, t);
+                    g.setColour(Colour(on ? 0xff2860a8 : 0xff17595c)); g.fillRect(r);
+                    const double len = o.secs[c].bars * o.barLen();
+                    int low = 127, high = 0;
+                    for (auto& n : o.secs[c].notes) if (n.track == t) { low = jmin(low, n.key); high = jmax(high, n.key); }
+                    g.setColour(Colour(0xffff9138));
+                    for (auto& n : o.secs[c].notes) if (n.track == t && n.start < len)
+                        g.fillRect(r.getX() + (float) (n.start / len) * r.getWidth(),
+                                   r.getBottom() - 3 - (n.key - low) / (float) jmax(12, high - low) * (r.getHeight() - 5),
+                                   jmax(1.5f, (float) (jmin(n.len, len - n.start) / len) * r.getWidth()), 2.0f);
+                }
+            }
+        }
+        void mouseDown(const MouseEvent& ev) override {
+            o.grabKeyboardFocus();
+            const auto p = cellAt(ev.x, ev.y);
+            if (ev.mods.isPopupMenu()) { if (!sel().contains(p)) a = b = p; repaint(); menu(); return; }
+            if (ev.y < top) { a = { p.x, 0 }; b = { p.x, o.tracks - 1 }; }            // klik judul: seluruh section
+            else if (ev.x < left) { a = { 0, p.y }; b = { numSec - 1, p.y }; }        // klik nama: seluruh track
+            else { b = p; if (!ev.mods.isShiftDown()) a = p; }
+            repaint();
+        }
+        void mouseDrag(const MouseEvent& ev) override {
+            if (ev.mods.isPopupMenu() || ev.getMouseDownX() < left || ev.getMouseDownY() < top) return;
+            b = cellAt(ev.x, ev.y); repaint();
+        }
+        void mouseDoubleClick(const MouseEvent& ev) override { if (ev.x >= left && ev.y >= top) open(); }
+        void open() { const auto p = b; setVisible(false); o.select(p.x); o.pick(p.y); }
+        void copy() {
+            const auto r = sel(); block.clear(); bw = r.getWidth(); bh = r.getHeight();
+            for (int t = r.getY(); t < r.getBottom(); ++t)
+                for (int c = r.getX(); c < r.getRight(); ++c) {
+                    Cell cell { o.secs[c].bars, {}, {} };
+                    for (auto& n : o.secs[c].notes) if (n.track == t) cell.notes.push_back(n);
+                    for (auto& ev : o.secs[c].events) if (ev.track == t) cell.events.push_back(ev);
+                    block.push_back(std::move(cell));
+                }
+            SystemClipboard::copyTextToClipboard("V Arranger: blok");
+        }
+        void erase(int c, int t) {
+            auto& n = o.secs[c].notes; n.erase(std::remove_if(n.begin(), n.end(), [t](const CNote& x) { return x.track == t; }), n.end());
+            auto& e2 = o.secs[c].events; e2.erase(std::remove_if(e2.begin(), e2.end(), [t](const CEvent& x) { return x.track == t; }), e2.end());
+        }
+        void remove() {
+            o.commit(); o.silence(); const auto r = sel();
+            for (int t = r.getY(); t < r.getBottom(); ++t) for (int c = r.getX(); c < r.getRight(); ++c) erase(c, t);
+            repaint();
+        }
+        void paste() {
+            o.commit(); o.silence(); const auto r = sel();
+            if (const auto f = midiOnClipboard(); f.existsAsFile()) { import(f, r.getPosition()); return; }
+            if (block.empty()) return;
+            const int w = jmax(bw, r.getWidth()), h = jmax(bh, r.getHeight());   // blok kecil diulang mengisi pilihan
+            std::bitset<numSec> empty; for (int c = 0; c < numSec; ++c) empty[(size_t) c] = o.secs[c].notes.empty();
+            for (int y = 0; y < h && r.getY() + y < o.tracks; ++y)
+                for (int x = 0; x < w && r.getX() + x < numSec; ++x) {
+                    const int c = r.getX() + x, t = r.getY() + y;
+                    const auto& src = block[(size_t) ((y % bh) * bw + x % bw)];
+                    erase(c, t);
+                    if (src.notes.empty() && src.events.empty()) continue;
+                    o.secs[c].bars = empty[(size_t) c] ? src.bars : jmax(o.secs[c].bars, src.bars);
+                    for (auto n : src.notes) { n.track = t; n.sel = false; o.secs[c].notes.push_back(n); }
+                    for (auto ev : src.events) { ev.track = t; o.secs[c].events.push_back(ev); }
+                }
+            o.fit(); repaint();
+        }
+        void import(const File& f, Point<int> p) { a = b = p; o.select(p.x); o.pick(p.y); o.importMidi(f, 0.0); repaint(); }
+        bool isInterestedInFileDrag(const StringArray& files) override { return files.size() > 0 && File(files[0]).hasFileExtension("mid;midi"); }
+        void filesDropped(const StringArray& files, int x, int y) override { o.commit(); import(File(files[0]), cellAt(x, y)); }
+        void menu() {
+            PopupMenu m;
+            m.addItem("Copy  (Ctrl+C)", [this] { copy(); });
+            m.addItem("Paste  (Ctrl+V)", [this] { paste(); });
+            m.addItem("Delete", [this] { remove(); });
+            m.addSeparator();
+            m.addItem("Buka di grid", [this] { open(); });
+            m.showMenuAsync({});
+        }
+        bool key(const KeyPress& k) {
+            if (k == KeyPress('c', ModifierKeys::commandModifier, 0)) copy();
+            else if (k == KeyPress('v', ModifierKeys::commandModifier, 0)) paste();
+            else if (k.getKeyCode() == KeyPress::deleteKey || k.getKeyCode() == KeyPress::backspaceKey) remove();
+            else if (k.getKeyCode() == KeyPress::returnKey) open();
+            return true;
+        }
+    } over { *this };
+    TextButton allB { "SEMUA TRACK" };
     Grid grid { *this }; RollView view; Ruler ruler { *this }; Viewport mixView; Component mixer; OwnedArray<CStrip> strips;
     MidiKeyboardState kb;
     struct Keys : Component {
@@ -1213,7 +1330,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         silence(); grid.drawing = grid.hit = -1; grid.resizing = 0; grid.moving.clear();
         last = std::move(history.back()); history.pop_back();
         for (int i = 0; i < numAll; ++i) { secs[i].bars = last[(size_t) i].bars; secs[i].notes = last[(size_t) i].notes; }
-        clearSel(); fit();
+        clearSel(); fit(); over.repaint();
     }
     void zoomRows(float delta, int y) {   // zoom atas-bawah, not di bawah mouse tetap di tempat
         if (delta == 0.0f) return;
@@ -1266,12 +1383,12 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         for (int i = 0; i < numSec; ++i) {
             addAndMakeVisible(secB[i]); secB[i].setButtonText(secName(i)); secB[i].setBounds(10 + i * 1880 / numSec, 108, 73, 32);
             secB[i].setTriggeredOnMouseDown(true);
-            secB[i].onClick = [this, i] { const bool menu = ModifierKeys::currentModifiers.isPopupMenu(); select(i); if (menu) sectionMenu(i); };
+            secB[i].onClick = [this, i] { const bool menu = ModifierKeys::currentModifiers.isPopupMenu(); over.setVisible(false); select(i); if (menu) sectionMenu(i); };
         }
         for (int i = 0; i < numPads; ++i) {
             addAndMakeVisible(padB[i]); padB[i].setButtonText(secName(numSec + i)); padB[i].setBounds(1150 + i * 94, 8, 90, 36);
             padB[i].setWantsKeyboardFocus(false); padB[i].setTriggeredOnMouseDown(true);
-            padB[i].onClick = [this, i] { const bool menu = ModifierKeys::currentModifiers.isPopupMenu(); select(numSec + i);
+            padB[i].onClick = [this, i] { const bool menu = ModifierKeys::currentModifiers.isPopupMenu(); over.setVisible(false); select(numSec + i);
                 if (menu) sectionMenu(numSec + i);
                 else if (!playPad(i)) { const int keys4[] = { 49, 39, 54, 56 }; e.pad(keys4[i]); } };
         }
@@ -1304,6 +1421,13 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
             c->setWantsKeyboardFocus(false);
         kb.addListener(this);
         setDraw(true); select(0); resetHistory();
+        addChildComponent(over); over.setBounds(10, 144, 1880, 524);
+        addAndMakeVisible(allB); allB.setBounds(10, 58, 150, 38); allB.setWantsKeyboardFocus(false);
+        allB.onClick = [this] {
+            if (over.isVisible()) { over.setVisible(false); return; }
+            if (cur >= numSec) select(lastSec);
+            over.a = over.b = { cur, jmin(track, tracks - 1) };
+            over.setVisible(true); over.toFront(false); grabKeyboardFocus(); };
         view.setViewPosition(0, (127 - 72) * rowH);
         lastXml = makeXml()->toString();
         midiPoll.f = [this] { pollMidi(); keys.refresh(); syncVel(); commit(); }; midiPoll.startTimer(20);
@@ -1667,7 +1791,29 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         SystemClipboard::copyTextToClipboard("V Arranger: not");   // menggantikan file yang disalin sebelumnya
     }
     // file .mid yang disalin di Explorer (Ctrl+C), atau alamat filenya berupa teks
+    static File midiDataOnClipboard() {
+        MemoryBlock found;
+       #if JUCE_WINDOWS
+        if (OpenClipboard(nullptr)) {
+            for (unsigned int f = EnumClipboardFormats(0); f != 0 && found.isEmpty(); f = EnumClipboardFormats(f)) {
+                if (f != 11 && f < 0xC000) continue;   // hanya RIFF dan format buatan aplikasi
+                if (void* h = GetClipboardData(f))
+                    if (auto* d = static_cast<const char*>(GlobalLock(h))) {
+                        const size_t size = GlobalSize(h);
+                        for (size_t i = 0; i + 14 <= size; ++i)
+                            if (std::memcmp(d + i, "MThd", 4) == 0) { found.append(d + i, size - i); break; }
+                        GlobalUnlock(h);
+                    }
+            }
+            CloseClipboard();
+        }
+       #endif
+        if (found.isEmpty()) return {};
+        const auto f = File::getSpecialLocation(File::tempDirectory).getChildFile("VArrangerClip.mid");
+        return f.replaceWithData(found.getData(), found.getSize()) ? f : File();
+    }
     static File midiOnClipboard() {
+        if (const auto raw = midiDataOnClipboard(); raw.existsAsFile()) return raw;
         String text = SystemClipboard::getTextFromClipboard().trim();
        #if JUCE_WINDOWS
         if (text.isEmpty()) {
@@ -1760,6 +1906,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         if (k == KeyPress('c', ModifierKeys::commandModifier, 0)) { copySel(); return true; }
         if (k == KeyPress('v', ModifierKeys::commandModifier, 0)) { paste(pos); return true; }   // di garis merah
         if (c == KeyPress::spaceKey) { if (playing) stopPlay(); else tool[4].onClick(); return true; }
+        if (over.isVisible()) return over.key(k);
         if ((c == 'R' || c == 'r') && !k.getModifiers().isCommandDown() && !k.getModifiers().isAltDown()) { tool[3].setToggleState(!tool[3].getToggleState(), dontSendNotification); return true; }
         if (c == KeyPress::backspaceKey || c == KeyPress::deleteKey) { deleteSel(); return true; }
         const int dx = c == KeyPress::leftKey ? -1 : c == KeyPress::rightKey ? 1 : 0;
