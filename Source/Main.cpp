@@ -87,6 +87,8 @@ public:
         vmidi[p].addEvent(MidiMessage::controllerEvent(1, 11, jmax(0, v - 1)), 0);
         vmidi[p].addEvent(MidiMessage::controllerEvent(1, 11, v), 1);
     }
+    std::atomic<int> pos16 { 0 };   // posisi 1/16 dalam bar (style bawaan)
+    void sendExpr(int p) { const ScopedLock l(lock); if (vst[p] && (swam[p] || exprCC[p] >= 0)) { vmidi[p].addEvent(MidiMessage::controllerEvent(1, 11, exprVal[p].load()), 0); kick[p] = (int) (rate * 6.0); } }
     void resetExpr() { const ScopedLock l(lock); for (auto& v : tVal) v = 100; }
     void relearn(const String& name, int cc) { const ScopedLock l(lock); for (int t = 0; t < 22; ++t) if (tvst[t] && tvst[t]->getName() == name) tCC[t] = cc; }
     void clearFx(int p) { const ScopedLock l(lock); auto& f = vfx[p]; f.rv.reset(); for (auto& d : f.d) std::fill(d.begin(), d.end(), 0.0f); f.p = 0; }
@@ -279,7 +281,7 @@ public:
         std::fill(chBank, chBank + 10, 0); std::fill(trBank, trBank + 22, 0);
         for (auto& f : fx) f.own = false;
     }
-    void start() { const ScopedLock l(lock); fadeGain = 1.0f; fadeStep = 0.0f; step = 0; wait = 0; playing = true; }
+    void start() { const ScopedLock l(lock); fadeGain = 1.0f; fadeStep = 0.0f; step = 0; pos16 = 0; wait = 0; playing = true; }
     void stop()  { const ScopedLock l(lock); fadeGain = 1.0f; fadeStep = 0.0f; playing = false; pending = -1; release(); if (section == Intro || section == Ending || section == Fill) section = MainA; }
 
     void audioDeviceAboutToStart(AudioIODevice* d) override {
@@ -578,6 +580,7 @@ private:
                 note(2, chordOn.getLast(), 0.5f);
             }
         }
+        pos16 = step;
         ++step;
         wait += rate * 15.0 / tempo;
     }
@@ -613,7 +616,7 @@ struct Silver : LookAndFeel_V4 {
             return;
         }
         if (!s.isVertical()) { LookAndFeel_V4::drawLinearSlider(g, x, y, w, h, pos, lo, hi, st, s); return; }
-        const float cx = x + w * 0.42f, capW = jmin(52.0f, w * 0.5f), capH = jmin(64.0f, h * 0.3f);
+        const float cx = x + w * 0.42f, capW = jmin(32.0f, w * 0.5f), capH = jmin(46.0f, h * 0.3f);
         g.setColour(Colour(skin().mark)); g.setFont(Font(FontOptions(12.0f)));
         for (int v : { 10, 5, 0, -5, -10, -20, -26 }) {
             const float ty = s.getPositionOfValue(v), th = v == 0 ? 2.0f : 1.0f;
@@ -622,7 +625,7 @@ struct Silver : LookAndFeel_V4 {
         }
         for (float dy = s.getPositionOfValue(5) + 5; dy < s.getPositionOfValue(-5) - 4; dy += 6)
             for (float dx = 0; dx < capW * 0.34f; dx += 8) { const float o = (int) (dy / 6) % 2 ? 4.0f : 0.0f; g.fillRect(cx - capW * 0.5f + dx + o, dy, 1.5f, 1.5f); g.fillRect(cx + capW * 0.16f + dx + o, dy, 1.5f, 1.5f); }
-        g.setColour(Colour(skin().track)); g.fillRoundedRectangle(cx - 6, y - 8.0f, 12, h + 16.0f, 6);
+        g.setColour(Colour(skin().track)); g.fillRoundedRectangle(cx - 2.5f, y - 8.0f, 5.0f, h + 16.0f, 2.5f);
         const Rectangle<float> cap(cx - capW / 2, pos - capH / 2, capW, capH);
         g.setColour(Colours::black.withAlpha(0.3f)); g.fillRoundedRectangle(cap.translated(5, 4), 4);
         ColourGradient grad(Colour(0xff999999), 0, cap.getY(), Colour(0xff222222), 0, cap.getBottom(), false);
@@ -639,20 +642,28 @@ struct SplitKeys : MidiKeyboardComponent {
     SplitKeys(Engine& en) : MidiKeyboardComponent(en.keys, horizontalKeyboard), e(en) {}
     void paintOverChildren(Graphics& g) override {
         g.setColour(Colours::red); g.fillRect(getRectangleForKey(e.split).getX() - 2.0f, 0.0f, 4.0f, (float) getHeight());
-        g.fillRect(handle()); g.setColour(Colours::white); g.drawRect(handle(), 1.5f);
     }
-    bool grabbing = false;
-    Rectangle<float> handle() { return { getRectangleForKey(e.split).getX() - 8.0f, 0.0f, 16.0f, 16.0f }; }
     void moveSplit(float x) {
         int best = 36; for (int n = 37; n <= 84; ++n) if (std::abs(getRectangleForKey(n).getX() - x) < std::abs(getRectangleForKey(best).getX() - x)) best = n;
         e.split = best; repaint();
     }
-    void mouseDown(const MouseEvent& ev) override { grabbing = handle().contains(ev.position); if (!grabbing) MidiKeyboardComponent::mouseDown(ev); }
-    void mouseDrag(const MouseEvent& ev) override { if (grabbing) moveSplit(ev.position.x); else MidiKeyboardComponent::mouseDrag(ev); }
-    void mouseUp(const MouseEvent& ev) override { if (!grabbing) MidiKeyboardComponent::mouseUp(ev); grabbing = false; }
     // klik kanan pada tuts = pindahkan split point
     bool mouseDownOnKey(int n, const MouseEvent& ev) override { if (!ev.mods.isPopupMenu()) return true; e.split = jlimit(36, 84, n); repaint(); return false; }
     bool mouseDraggedToKey(int, const MouseEvent& ev) override { return !ev.mods.isPopupMenu(); }
+};
+
+// kotak merah kecil di atas tuts
+struct SplitHandle : Component {
+    SplitKeys& k;
+    SplitHandle(SplitKeys& keys) : k(keys) {}
+    float at() const { return k.getRectangleForKey(k.e.split).getX(); }
+    bool hitTest(int x, int) override { return std::abs(x - at()) <= 9.0f; }
+    void paint(Graphics& g) override {
+        const float x = at();
+        g.setColour(Colours::red); g.fillRect(x - 5.0f, 4.0f, 10.0f, 10.0f); g.fillRect(x - 1.0f, 14.0f, 2.0f, getHeight() - 14.0f);
+        g.setColour(Colours::white); g.drawRect(x - 5.0f, 4.0f, 10.0f, 10.0f, 1.0f);
+    }
+    void mouseDrag(const MouseEvent& ev) override { k.moveSplit(ev.position.x); repaint(); }
 };
 
 struct Chip : TextButton {
@@ -1393,6 +1404,11 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
             }
     }
     void liveEnter(int s) { liveSilence(); liveSec = s; liveNext = -1; livePos = 0; liveEvents(-0.001, 0.0001); }
+    void position(int& bar, int& beat, int& total) const {
+        const double b = barLen(), p = running ? livePos : 0.0;
+        total = jmax(1, (int) std::ceil(secs[liveSec].bars - 0.01));
+        bar = jlimit(1, total, (int) (p / b) + 1); beat = (int) std::fmod(p, b) + 1;
+    }
     void liveTick() {
         if (!e.playing || isVisible()) {
             if (running) { running = false; liveSilence(); liveNext = -1; if (liveSec < 8 || liveSec > 15) liveSec = liveVar; }
@@ -1914,7 +1930,8 @@ struct Canvas : Component, private Timer {
         const char* parts3[] = { "LEFT", "RH 1", "RH 2" };
         for (int i = 0; i < 3; ++i) partB[i] = btn(parts3[i], { 1564 + i * 111, 316, 108, 44 }, [this, i] { if (!ModifierKeys::currentModifiers.isPopupMenu()) e.power(i, !e.on[i]); });
         for (int i = 0; i < 3; ++i) { partB[i]->getProperties().set("lamp", true); partB[i]->addMouseListener(this, false); partB[i]->setTriggeredOnMouseDown(true); }
-        pageA.add(&keyboard); addAndMakeVisible(keyboard); keyboard.setBounds(126, 386, 886, 56);
+        pageA.add(&keyboard); addAndMakeVisible(keyboard); keyboard.setBounds(126, 394, 886, 48);
+        pageA.add(&splitHandle); addAndMakeVisible(splitHandle); splitHandle.setBounds(126, 376, 886, 18);
         keyboard.setOctaveForMiddleC(4); keyboard.setAvailableRange(36, 96); keyboard.setScrollButtonsVisible(false); keyboard.setKeyWidth(886.0f / 36.0f);
         keyboard.setWantsKeyboardFocus(false); keyboard.setMouseClickGrabsKeyboardFocus(false);
         acmp = btn("ACMP", { 16, 462, 52, 56 }, [this] { e.acmp = !e.acmp; });
@@ -1966,7 +1983,7 @@ struct Canvas : Component, private Timer {
         bankSet = jlimit(0, numBankSets - 1, file("PCABankSet.txt").loadFileAsString().getIntValue());
         bankTitle = add(new Label(), { 1050, 374, 145, 28 });
         bankTitle->setEditable(true);
-        bankTitle->setColour(Label::backgroundColourId, Colours::white); bankTitle->setColour(Label::textColourId, Colours::black);
+        bankTitle->setColour(Label::backgroundColourId, Colour(0xffadd8e6)); bankTitle->setColour(Label::textColourId, Colours::black);
         bankTitle->setColour(Label::textWhenEditingColourId, Colours::black);
         bankTitle->onTextChange = [this] { titleFile().replaceWithText(bankTitle->getText().trim()); showTitle(); };
         showTitle();
@@ -2034,7 +2051,8 @@ struct Canvas : Component, private Timer {
         }
         btn("EDIT", { 1564, 169, 58, 21 }, [this] {   // ganti / hapus gambar preview
             const String keepName = shownName;
-            pictureMenu(shownName.isNotEmpty() ? shownName : partName[1]);
+            if (shownName.isEmpty() && bankPic.isNotEmpty()) pictureMenu("Gambar " + bankPic.replace("_", " "), bankPic);
+            else pictureMenu(shownName.isNotEmpty() ? shownName : partName[1]);
             shownName = keepName; });
         page = true;
         btn("< MAIN", { 8, 2, 170, 34 }, [this] { show(false); });
@@ -2117,7 +2135,9 @@ struct Canvas : Component, private Timer {
         preview(g);
         g.setColour(Colour(0xff43201c)); g.fillRect(490, 326, 1046, 38);
         g.setColour(Colours::white);
-        g.drawText(info, 500, 334, 1020, 24, Justification::left);
+        g.drawText(info, 500, 334, 736, 24, Justification::left);
+        drawPosition(g);
+        g.setFont(FontOptions(17.0f));
         g.setColour(Colours::white); g.fillRoundedRectangle(16.0f, 386.0f, 100.0f, 56.0f, 5.0f);
         g.setColour(Colour(0xff1e88ff)); g.drawRoundedRectangle(16.0f, 386.0f, 100.0f, 56.0f, 5.0f, 2.0f);
         g.setColour(Colour(0xff111111)); g.setFont(FontOptions(13.0f, Font::bold));
@@ -2149,11 +2169,11 @@ struct Canvas : Component, private Timer {
     }
 
     void saveAll() {
-        warmer.stopTimer(); saveSession();
+        warmer.stopTimer(); saveSession(); persistSwam();
         if (maker) { maker->warm.stopTimer(); maker->autosave.stopTimer(); maker->padStop(); maker->grabAll(); maker->autoSave(); }
     }
 private:
-    SplitKeys keyboard { e };
+    SplitKeys keyboard { e }; SplitHandle splitHandle { keyboard };
     TextButton* bankB[16] {}; Label* nameBox = nullptr; Label ghost; int current = 0;
     static constexpr int numBankSets = 32, numBars = 40, numActions = 50;
     TextButton *resetT, *stopB, *panicB, *partsB[25] {};
@@ -2178,7 +2198,7 @@ private:
     std::vector<PartVst> warmList; size_t warmPos = 0; StyleCreator::Ticker warmer;
     int lastBank = -1; bool restoring = false;
     std::unique_ptr<PluginWindow> editor[3];
-    Image picture, artImage; String pictureFor { "?" }, shownName, artPath;
+    Image picture, artImage; String pictureFor { "?" }, shownName, artPath, bankPic;
     std::unique_ptr<Viewport> list;
     float shownLevel[3] {}; bool locked[3] {}, wasLearning[3] {}; float hue = 0.0f, bars[numBars] {};
     OwnedArray<Component> widgets; Array<Component*> pageA, pageB;
@@ -2464,12 +2484,29 @@ private:
             message = "SoundFont dikosongkan, silakan Load SoundFont"; });
         m.showMenuAsync({});
     }
+    // angka bar.ketukan; intro = count in; hijau saat bar terakhir
+    void drawPosition(Graphics& g) {
+        int bar = 1, beat = 1, total = 1; bool intro; String name;
+        if (isLive()) { maker->position(bar, beat, total); intro = maker->liveSec < 8; name = StyleCreator::secName(maker->liveSec); }
+        else { beat = (e.playing ? e.pos16.load() / 4 : 0) + 1; intro = e.section == Intro; name = sectionNames[e.section]; }
+        const Rectangle<float> box(1246.0f, 328.0f, 286.0f, 34.0f);   // kanan bawah, di bawah garis grafik
+        g.setColour(Colours::black.withAlpha(0.8f)); g.fillRoundedRectangle(box, 6.0f);
+        g.setColour(Colours::white); g.setFont(FontOptions(13.0f, Font::bold));
+        g.drawText(intro ? name + " COUNT IN" : name, 1254, 329, 150, 16, Justification::left);
+        g.drawText("BAR " + String(bar) + " / " + String(total) + (intro ? "  KETUK " + String(beat) : String()), 1254, 345, 150, 16, Justification::left);
+        g.setColour(e.playing && bar == total ? Colour(0xff00e65a) : Colours::white);
+        g.setFont(FontOptions(30.0f, Font::bold));
+        g.drawText(intro ? String(bar) : String(bar) + "." + String(beat), 1406, 328, 118, 34, Justification::right);
+    }
     void preview(Graphics& g) {
         const String title = shownName.isNotEmpty() ? shownName : partName[1];
         const String n = title.toLowerCase();
         auto has = [&n](const char* words) { for (auto& w : StringArray::fromTokens(words, false)) if (n.contains(w)) return true; return false; };
-        if (title != pictureFor) {
-            pictureFor = title; picture = ImageFileFormat::loadFrom(pictureFile(title));
+        const String own = shownName.isEmpty() ? bankPic : String();
+        if (title + "|" + own != pictureFor) {
+            pictureFor = title + "|" + own;
+            picture = own.isNotEmpty() && pictureFile(own).existsAsFile() ? ImageFileFormat::loadFrom(pictureFile(own)) : Image();
+            if (picture.isNull()) picture = ImageFileFormat::loadFrom(pictureFile(title));
             if (picture.isNull()) for (auto& f : pictures().findChildFiles(File::findFiles, false, "*.png;*.jpg;*.jpeg;*.gif"))
                 if (n.contains(f.getFileNameWithoutExtension().toLowerCase())) { picture = ImageFileFormat::loadFrom(f); break; }
         }
@@ -2523,14 +2560,16 @@ private:
         return c.start(StringArray { "powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", script })
             && c.waitForProcessToFinish(15000) && c.getExitCode() == 0;
     }
-    void pictureMenu(const String& name) {
+    String bankKey(int i) const { return "bank_" + setTag() + String(i + 1); }
+    void pictureMenu(const String& name, String key = {}) {
+        if (key.isEmpty()) key = name;
         shownName = name; pictureFor = "?";
         PopupMenu m;
         m.addSectionHeader(name);
-        m.addItem("Ganti gambar...", [this, name] { choose(pictures(), "*", false, [this, name](File src) {
-            message = importPicture(src, pictureFile(name)) ? "Gambar disimpan" : "Format gambar tidak bisa dibaca";
+        m.addItem("Ganti gambar...", [this, key] { choose(pictures(), "*", false, [this, key](File src) {
+            message = importPicture(src, pictureFile(key)) ? "Gambar disimpan" : "Format gambar tidak bisa dibaca";
             ImageCache::releaseUnusedImages(); pictureFor = "?"; }); });
-        m.addItem("Hapus gambar", [this, name] { pictureFile(name).deleteFile(); pictureFor = "?"; });
+        m.addItem("Hapus gambar", [this, key] { pictureFile(key).deleteFile(); pictureFor = "?"; });
         m.showMenuAsync({});
     }
     void spectrum() {
@@ -2589,9 +2628,9 @@ private:
         locked[p] = has;
         e.exprCC[p] = savedExpr(path, has ? saved[0].getIntValue() : -1); locked[p] = e.exprCC[p] >= 0;
         e.wire[p][0] = has ? saved[1].getIntValue() : 0; e.wire[p][1] = has ? saved[2].getIntValue() : 1;
-        if (!e.moved[p]) e.exprVal[p] = 100;   // langsung bersuara; setelah itu ikut fader
+        e.exprVal[p] = 100; e.moved[p] = false;   // selalu mulai dari 100
         for (int i = 0; i < 2; ++i) e.vfxAmt[p][i] = saved.size() >= 7 ? saved[5 + i].getFloatValue() : 0.0f;
-        lastBank = -1; use(p, v, path); unmute(p); saveSession();
+        bankPic.clear(); lastBank = -1; use(p, v, path); unmute(p); saveSession();
         if (saved.size() >= 8) e.vfxAmt[p][2] = saved[7].getFloatValue(); message = "VST aktif: " + v->getName(); return true;
     }
     // ---- sesi terakhir: dipasang lagi saat aplikasi dibuka ----
@@ -2631,13 +2670,26 @@ private:
         };
         warmer.startTimer(400);
     }
-    void removeVst(int p) { lastBank = -1; use(p, nullptr, {}); }
+    void saveVstFile(int p) {
+        StringArray v { String(e.exprCC[p].load()), String(e.wire[p][0].load()), String(e.wire[p][1].load()), String(e.exprVal[p].load()), stateOf(*e.vst[p]), String(e.vfxAmt[p][0].load()), String(e.vfxAmt[p][1].load()), String(e.vfxAmt[p][2].load()) };
+        vstFile(vstPath[p]).replaceWithText(v.joinIntoString("\n"));
+    }
+    // MIDI learn di dalam SWAM tersimpan di state plugin: simpan otomatis saat ditutup
+    void persistSwam() {
+        for (int p = 0; p < 3; ++p) if (e.vst[p] && e.swam[p]) {
+            saveVstFile(p);
+            if (bankPic.isEmpty()) continue;
+            const auto f = keep("PCABank3_" + bankPic.substring(5) + ".txt");
+            StringArray v; v.addLines(f.loadFileAsString());
+            if (v.size() >= 28 && v[10 + p * 6] == vstPath[p]) { v.set(11 + p * 6, stateOf(*e.vst[p])); f.replaceWithText(v.joinIntoString("\n")); }
+        }
+    }
+    void removeVst(int p) { bankPic.clear(); lastBank = -1; use(p, nullptr, {}); }
     void editVst(int p) {
         if (!editor[p]) {
             editor[p] = std::make_unique<PluginWindow>(*e.vst[p], e.wire[p], e.vfxAmt[p]);
             editor[p]->save.onClick = [this, p] {
-                StringArray v { String(e.exprCC[p].load()), String(e.wire[p][0].load()), String(e.wire[p][1].load()), String(e.exprVal[p].load()), stateOf(*e.vst[p]), String(e.vfxAmt[p][0].load()), String(e.vfxAmt[p][1].load()), String(e.vfxAmt[p][2].load()) };
-                vstFile(vstPath[p]).replaceWithText(v.joinIntoString("\n"));
+                saveVstFile(p);
                 locked[p] = true; e.learning[p] = false; message = "VST tersimpan";
             };
             editor[p]->learn.onClick = [this, p] {
@@ -2697,7 +2749,7 @@ private:
                 ghost.setVisible(false);
                 if (list) list->setAlpha(1.0f);
                 const auto at = getLocalPoint(nullptr, screen);
-                for (int b = 0; b < 16; ++b) if (bankRect(b).contains(at) && pick()) { nameFile(b).replaceWithText(name); store(b); bankLabel(b); select(b); }
+                for (int b = 0; b < 16; ++b) if (bankRect(b).contains(at) && pick()) { nameFile(b).replaceWithText(name); pictureFile(bankKey(b)).deleteFile(); store(b); bankLabel(b); select(b); }
             };
         };
         for (auto& path : plugins()) row(File(path).getFileNameWithoutExtension(), [this, part, path] { return loadVst(part, path); });
@@ -2722,6 +2774,7 @@ private:
         for (int p = 0; p < 3; ++p) for (int k = 0; k < 2; ++k) v.add(String(e.vfxAmt[p][k].load()));
         for (int p = 0; p < 3; ++p) v.add(String(e.vfxAmt[p][2].load()));
         bankFile(i).replaceWithText(v.joinIntoString("\n"));
+        bankPic = bankKey(i); lastBank = i; shownName.clear();
         preload();
         if (nameFile(i).loadFileAsString().isEmpty()) nameFile(i).replaceWithText(partName[1]);
         bankLabel(i); select(i);
@@ -2732,16 +2785,16 @@ private:
         StringArray v; v.addLines(bankFile(i).loadFileAsString());
         if (v.size() < 28) { message = "Bank kosong"; return; }
         lastBank = i;   // diingat untuk sesi berikutnya
+        bankPic = bankKey(i); shownName.clear();
         for (int p = 0; p < 3; ++p) {
             const int at = 10 + p * 6;
-            const int live = e.moved[p] ? e.exprVal[p].load() : -1;
-            e.exprCC[p] = v[at + 2].getIntValue(); e.wire[p][0] = v[at + 3].getIntValue(); e.wire[p][1] = v[at + 4].getIntValue(); e.exprVal[p] = v[at + 5].getIntValue();
+            e.exprCC[p] = v[at + 2].getIntValue(); e.wire[p][0] = v[at + 3].getIntValue(); e.wire[p][1] = v[at + 4].getIntValue();
             if (v[at].isNotEmpty()) e.exprCC[p] = savedExpr(v[at], e.exprCC[p].load());
-            if (!e.moved[p]) e.exprVal[p] = 100;   // langsung bersuara tanpa angkat fader
-            else if (live >= 0) e.exprVal[p] = live;   // fader sudah dipakai: ikut posisinya
+            e.exprVal[p] = 100; e.moved[p] = false;   // selalu mulai dari 100
             locked[p] = e.exprCC[p] >= 0;
             auto* next = v[at].isEmpty() ? nullptr : fetch(p, v[at], v[at + 1]);
             if (next != e.vst[p]) use(p, next, v[at]);
+            e.sendExpr(p);
             setInstrument(p, v[p].getIntValue()); e.power(p, v[7 + p] == "1");
         }
         for (int p = 0; p < 3; ++p) for (int k = 0; k < 2; ++k) { const float a = v[28 + p * 2 + k].getFloatValue(); if (a != e.vfxAmt[p][k]) e.clearFx(p); e.vfxAmt[p][k] = a; }
