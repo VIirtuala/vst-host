@@ -599,12 +599,12 @@ struct Silver : LookAndFeel_V4 {
         const Skin& k = b.getProperties().contains("skin") ? skins[(int) b.getProperties()["skin"]] : skin();
         g.setGradientFill(ColourGradient(Colour(down ? k.down : k.top), 0, 0, Colour(k.bottom), 0, r.getBottom(), false));
         g.fillRoundedRectangle(r, 5);
-        if (b.getProperties().contains("lamp")) { g.setColour(b.getToggleState() ? Colour(0xff1470ff) : Colour(0xffe01818)); g.fillEllipse(8, r.getCentreY() - 7, 14, 14); }
+        if (b.getProperties().contains("lamp")) { g.setColour(b.getToggleState() ? Colour(0xff1470ff) : Colour(0xffe01818)); g.fillEllipse(8, r.getCentreY() - 4.5f, 9, 9); }
         g.setColour(Colour(b.getToggleState() ? 0xff1e88ff : 0xff6e6e6e));
         g.drawRoundedRectangle(r, 5, b.getToggleState() ? 1.2f : 1.0f);
     }
     void drawButtonText(Graphics& g, TextButton& b, bool, bool) override {
-        g.setColour(Colour(b.getProperties().contains("skin") ? skins[(int) b.getProperties()["skin"]].text : skin().text)); g.setFont(FontOptions(b.getProperties().contains("small") ? 11.0f : 17.0f));
+        g.setColour(Colour(b.getProperties().contains("skin") ? skins[(int) b.getProperties()["skin"]].text : skin().text)); g.setFont(FontOptions(b.getProperties().contains("small") ? 11.0f : b.getProperties().contains("lamp") ? 14.0f : 17.0f));
         g.drawFittedText(b.getButtonText(), b.getLocalBounds().reduced(b.getProperties().contains("small") ? 1 : 3), Justification::centred, 2);
     }
     void drawLinearSlider(Graphics& g, int x, int y, int w, int h, float pos, float lo, float hi,
@@ -1925,12 +1925,12 @@ struct Canvas : Component, private Timer {
                 const File f = styleFiles[i]; if (!f.existsAsFile()) return;
                 pickStyle(i); show(true); };
         }
-        for (int i = 0; i < 3; ++i) faders[i] = fader({ 1566 + i * 111, 196, 104, 116 }, i == 0 ? 3 : i == 1 ? 0 : 4, 0);
+        for (int i = 0; i < 3; ++i) faders[i] = fader({ 1566 + i * 111, 196, 104, 130 }, i == 0 ? 3 : i == 1 ? 0 : 4, 0);
         for (int i = 0; i < 3; ++i) faders[i]->onValueChange = [this, i] {
             const int ch[] = { 3, 0, 4 }; const float db = (float) faders[i]->getValue();
             shownLevel[i] = db; e.vfxAmt[i][2] = db; e.setVolume(ch[i], db); };
         const char* parts3[] = { "LEFT", "RH 1", "RH 2" };
-        for (int i = 0; i < 3; ++i) partB[i] = btn(parts3[i], { 1564 + i * 111, 316, 108, 44 }, [this, i] { if (!ModifierKeys::currentModifiers.isPopupMenu()) e.power(i, !e.on[i]); });
+        for (int i = 0; i < 3; ++i) partB[i] = btn(parts3[i], { 1564 + i * 111, 332, 108, 30 }, [this, i] { if (!ModifierKeys::currentModifiers.isPopupMenu()) e.power(i, !e.on[i]); });
         for (int i = 0; i < 3; ++i) { partB[i]->getProperties().set("lamp", true); partB[i]->addMouseListener(this, false); partB[i]->setTriggeredOnMouseDown(true); }
         pageA.add(&keyboard); addAndMakeVisible(keyboard); keyboard.setBounds(126, 394, 886, 48);
         pageA.add(&splitHandle); addAndMakeVisible(splitHandle); splitHandle.setBounds(126, 376, 886, 18);
@@ -1984,8 +1984,8 @@ struct Canvas : Component, private Timer {
         saveB = btn("SAVE", { 1529, 534, 80, 28 }, [this] { saving = !saving; });
         bankSet = jlimit(0, numBankSets - 1, file("PCABankSet.txt").loadFileAsString().getIntValue());
         bankTitle = add(new Label(), { 1050, 374, 145, 28 });
-        bankTitle->setEditable(true);
-        bankTitle->setColour(Label::backgroundColourId, Colour(0xffadd8e6)); bankTitle->setColour(Label::textColourId, Colours::black);
+        bankTitle->setEditable(true); bankTitle->setJustificationType(Justification::centred);
+        bankTitle->setColour(Label::backgroundColourId, Colour(0xff1e88ff)); bankTitle->setColour(Label::textColourId, Colours::black);
         bankTitle->setColour(Label::textWhenEditingColourId, Colours::black);
         bankTitle->onTextChange = [this] { titleFile().replaceWithText(bankTitle->getText().trim()); showTitle(); };
         showTitle();
@@ -2155,12 +2155,12 @@ struct Canvas : Component, private Timer {
         g.drawText(info, 500, 334, 736, 24, Justification::left);
         drawPosition(g);
         g.setFont(FontOptions(17.0f));
-        g.setColour(Colours::white); g.fillRoundedRectangle(16.0f, 386.0f, 100.0f, 56.0f, 5.0f);
-        g.setColour(Colour(0xff1e88ff)); g.drawRoundedRectangle(16.0f, 386.0f, 100.0f, 56.0f, 5.0f, 1.0f);
+        g.setColour(Colours::white); g.fillRoundedRectangle(16.0f, 394.0f, 100.0f, 48.0f, 5.0f);
+        g.setColour(Colour(0xff1e88ff)); g.drawRoundedRectangle(16.0f, 394.0f, 100.0f, 48.0f, 5.0f, 1.0f);
         g.setColour(Colour(0xff111111)); g.setFont(FontOptions(13.0f, Font::bold));
-        g.drawText("SPLIT POINT", 16, 392, 100, 18, Justification::centred);
-        g.setFont(FontOptions(20.0f, Font::bold));
-        g.drawText(MidiMessage::getMidiNoteName(e.split, true, true, 4), 16, 414, 100, 22, Justification::centred);
+        g.drawText("SPLIT POINT", 16, 398, 100, 16, Justification::centred);
+        g.setFont(FontOptions(19.0f, Font::bold));
+        g.drawText(MidiMessage::getMidiNoteName(e.split, true, true, 4), 16, 417, 100, 20, Justification::centred);
         g.setFont(FontOptions(17.0f)); g.setColour(Colour(skin().ink));
         g.drawText("TRANS " + String(e.trans.load()), 396, 478, 70, 24, Justification::centred);
         g.drawText("OCT " + String(e.oct.load()), 524, 478, 62, 24, Justification::centred);
