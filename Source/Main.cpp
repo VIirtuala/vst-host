@@ -2517,7 +2517,7 @@ private:
         g.setColour(Colours::white); g.setFont(FontOptions(13.0f, Font::bold));
         g.drawText(title, 1612, 177, 230, 18, Justification::centred);
         if (picture.isValid()) {   // gambar ditampilkan utuh (tidak dipotong)
-            g.drawImage(picture, Rectangle<float>(1562.0f, 38.0f, 330.0f, 138.0f), RectanglePlacement::centred);
+            g.drawImage(picture, Rectangle<float>(1562.0f, 38.0f, 330.0f, 138.0f), RectanglePlacement::stretchToFit);
             return;
         }
         Path p;
