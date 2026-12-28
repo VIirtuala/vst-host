@@ -208,14 +208,39 @@ public:
     struct Ctl { int track, type, val; };   // type: 0 bend, 1 mod wheel, 2 sustain
     std::vector<Ctl> ctl; bool sus[22] {}; std::bitset<128> susHeld[22];
     std::vector<Ctl> takeCtl() { const ScopedLock l(lock); std::vector<Ctl> c; c.swap(ctl); return c; }
+    // ---- jadwal not: dibunyikan tepat pada sampelnya oleh thread audio ----
+    std::atomic<int64> clock { 0 };   // jumlah sampel yang sudah diputar
+    enum { dueOff, dueReset, dueCtl, dueOn };   // urutan kalau waktunya sama
+    struct Due { int64 at; int kind, track, key; float val; int id; };   // id: not asal (untuk ganti chord)
+    std::vector<Due> due; int ofs = 0;   // ofs: posisi event di dalam blok audio (untuk VST)
+    void schedule(int64 at, int kind, int t, int key, float val, int id = 0) {
+        const ScopedLock l(lock); const Due d { at, kind, t, key, val, id };
+        due.insert(std::upper_bound(due.begin(), due.end(), d, [](const Due& a, const Due& b) { return a.at != b.at ? a.at < b.at : a.kind < b.kind; }), d);
+    }
+    void flush(int t) { const ScopedLock l(lock); due.erase(std::remove_if(due.begin(), due.end(), [t](const Due& d) { return d.track == t; }), due.end()); }
+    bool retune(int id, int key, bool onlyWaiting) {   // true: Note On belum berbunyi
+        const ScopedLock l(lock); bool waiting = false;
+        for (auto& d : due) if (d.id == id && d.kind == dueOn) waiting = true;
+        if (waiting || !onlyWaiting) for (auto& d : due) if (d.id == id) d.key = key;
+        return waiting;
+    }
+    void runDue(int64 now, int offset) {
+        size_t n = 0; ofs = offset;
+        for (; n < due.size() && due[n].at <= now; ++n) {
+            const auto d = due[n];
+            if (d.kind == dueOn) cNote(d.track, d.key, d.val); else if (d.kind == dueOff) cNote(d.track, d.key, 0);
+            else if (d.kind == dueCtl) cEvent(d.track, d.key, (int) d.val); else ctrlReset(d.track);
+        }
+        due.erase(due.begin(), due.begin() + (std::ptrdiff_t) n); ofs = 0;
+    }
     void cEvent(int t, int type, int val) {
         const ScopedLock l(lock);
         trackControl(t, type == 0 ? MidiMessage::pitchWheel(1, val) : MidiMessage::controllerEvent(1, type == 1 ? 1 : 64, val));
     }
     void ctrlReset(int t) {
         const ScopedLock l(lock); releaseSus(t); bend[t] = 8192; mod[t] = 0;
-        if (tvst[t]) { tmidi[t].addEvent(MidiMessage::pitchWheel(1, 8192), 0); tmidi[t].addEvent(MidiMessage::controllerEvent(1, 64, 0), 0);
-            if (tCC[t] != 1) tmidi[t].addEvent(MidiMessage::controllerEvent(1, 1, 0), 0); }
+        if (tvst[t]) { tmidi[t].addEvent(MidiMessage::pitchWheel(1, 8192), ofs); tmidi[t].addEvent(MidiMessage::controllerEvent(1, 64, 0), ofs);
+            if (tCC[t] != 1) tmidi[t].addEvent(MidiMessage::controllerEvent(1, 1, 0), ofs); }
         else if (auto* f = trackSynth(t)) tsf_channel_set_pitchwheel(f, 10 + t, 8192);
     }
     void releaseSus(int t) {
@@ -226,14 +251,14 @@ public:
     void cNote(int t, int key, float vel) {
         const ScopedLock l(lock); if (banks.empty()) return;
         tsounding[t].set((size_t) key, vel > 0);
-        if (tvst[t]) { if (vel > 0 && (tSwam[t] || tCC[t] >= 0)) tmidi[t].addEvent(MidiMessage::controllerEvent(1, 11, tVal[t]), 0); tmidi[t].addEvent(vel > 0 ? MidiMessage::noteOn(1, key, vel) : MidiMessage::noteOff(1, key), 0); return; }
+        if (tvst[t]) { if (vel > 0 && (tSwam[t] || tCC[t] >= 0)) tmidi[t].addEvent(MidiMessage::controllerEvent(1, 11, tVal[t]), ofs); tmidi[t].addEvent(vel > 0 ? MidiMessage::noteOn(1, key, vel) : MidiMessage::noteOff(1, key), ofs); return; }
         auto* f = trackSynth(t); if (!f) return;
         if (t == 16 && vel > 0) tsf_channel_set_presetnumber(f, 26, 0, 1);
         if (vel > 0) susHeld[t].reset((size_t) key); else if (sus[t]) { susHeld[t].set((size_t) key); return; }
         if (vel > 0) tsf_channel_note_on(f, 10 + t, key, vel); else tsf_channel_note_off(f, 10 + t, key);
     }
     void cOff(int t) {
-        const ScopedLock l(lock);
+        const ScopedLock l(lock); flush(t);
         if (t != 16 && t != 17) ctrlReset(t);
         if (tvst[t]) {   // SWAM mengabaikan All Notes Off, jadi kirim Note Off satu per satu
             for (int k = 0; k < 128; ++k) if (tsounding[t][(size_t) k]) tmidi[t].addEvent(MidiMessage::noteOff(1, k), 0);
@@ -367,8 +392,11 @@ public:
         for (const auto meta : midi) handle(meta.getMessage());
         if (chans < 1) return;
         for (int done = 0; done < n;) {
+            const int64 now = clock.load() + done;
+            runDue(now, done);
             if (playing && wait <= 0) tick();
             int len = jmin(n - done, 4096);
+            if (!due.empty()) len = (int) jlimit((int64) 1, (int64) len, due.front().at - now);
             if (playing) len = jmin(len, jmax(1, (int) std::ceil(wait)));
             if (std::any_of(mod, mod + 22, [](int v) { return v > 0; })) {
                 len = jmin(len, 256);
@@ -393,6 +421,7 @@ public:
             if (playing) wait -= len;
             done += len;
         }
+        clock += n;
         const int chOf[] = { 3, 0, 4 };
         for (int p = 0; p < 3; ++p) {
             if (vst[p]) {
@@ -454,7 +483,7 @@ private:
     void trackControl(int t, const MidiMessage& m) {
         if (tvst[t]) { auto c = m; c.setChannel(1);
             if (m.isController() && (m.getControllerNumber() == tCC[t] || (tSwam[t] && m.getControllerNumber() == 11))) { tVal[t] = m.getControllerValue(); c = MidiMessage::controllerEvent(1, 11, tVal[t]); }
-            tmidi[t].addEvent(c, 0); return; }
+            tmidi[t].addEvent(c, ofs); return; }
         if (m.isPitchWheel()) { bend[t] = m.getPitchWheelValue(); applyPitch(t, 0); }
         else if (m.isController() && m.getControllerNumber() == 1) { mod[t] = m.getControllerValue(); applyPitch(t, 0); }
         else if (m.isController() && m.getControllerNumber() == 64) { if (m.getControllerValue() >= 64) sus[t] = true; else releaseSus(t); }
@@ -1328,7 +1357,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         zoom.setRange(8, 800, 1); zoom.setValue(ppb); zoom.setBounds(1220, 62, 260, 30); zoom.onValueChange = [this] { zoomTime(zoom.getValue(), 0); };
         tool[0].onClick = [this] { setDraw(false); }; tool[1].onClick = [this] { setDraw(true); };
         tool[2].setClickingTogglesState(true); tool[3].setClickingTogglesState(true);
-        tool[4].onClick = [this] { silence(); playing = true; if (pos >= length()) pos = 0; lastMs = Time::getMillisecondCounterHiRes(); advance(pos - 0.001, pos + 0.0001); startTimer(5); };
+        tool[4].onClick = [this] { silence(); playing = true; if (pos >= length()) pos = 0; restart(pos); timerCallback(); startTimer(5); };
         tool[5].onClick = [this] { stopPlay(); };
         for (int i = 0; i < numSec; ++i) {
             addAndMakeVisible(secB[i]); secB[i].setButtonText(secName(i)); secB[i].setBounds(10 + i * 1880 / numSec, 108, 73, 32);
@@ -1421,8 +1450,8 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     void refreshInstruments() { for (auto* s : strips) fillInstruments(s->inst); for (auto* s : padStrips) fillInstruments(s->inst); }
     StringArray trackNames() const { StringArray a; for (auto* s : strips) a.add(s->name.getText()); return a; }
     // ---- pemutar layar utama ----
-    Ticker live; bool liveOn = false, running = false; int liveSec = 8, liveVar = 8, liveNext = -1; double livePos = 0, liveMs = 0;
-    struct Voice { int track, key; double end; CNote src; }; std::vector<Voice> voices; int chordSeen = -1;
+    Ticker live; bool liveOn = false, running = false; int liveSec = 8, liveVar = 8, liveNext = -1; double livePos = 0; int64 liveAt = 0;
+    struct Voice { int track, key; double end; CNote src; int64 offAt; int id; }; int voiceId = 0; std::vector<Voice> voices; int chordSeen = -1;
     bool hasNotes() const { for (int i = 0; i < numSec; ++i) if (!secs[i].notes.empty()) return true; return false; }
     // ---- PAD: sekali putar dari layar utama, mengikuti chord ----
     struct PadNote { int pad, track, key, vel; double start, end; bool on; };
@@ -1430,20 +1459,20 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         const auto& v = secs[numSec + p].notes;
         return "PAD " + String(p + 1) + (v.empty() ? String() : "\n" + strip(padBase + p)->inst.getText());
     }
-    std::vector<PadNote> padNotes; double padPos[numPads] {}, padMs = 0; Ticker padTick;
+    std::vector<PadNote> padNotes; double padPos[numPads] {}; int64 padAt[numPads] {}; Ticker padTick;
     void padStop(int pad = -1) {
         for (int i = (int) padNotes.size(); --i >= 0;) {
             auto& n = padNotes[(size_t) i];
             if (pad >= 0 && n.pad != pad) continue;
             if (n.on) e.cNote(n.track, n.key, 0);
+            e.flush(n.track);
             padNotes.erase(padNotes.begin() + i);
         }
     }
     bool playPad(int p) {   // false: pad kosong
         const auto& src = secs[numSec + p];
         if (src.notes.empty()) return false;
-        if (padNotes.empty()) padMs = Time::getMillisecondCounterHiRes();
-        padStop(p); padPos[p] = 0; e.wake();
+        padStop(p); e.flush(padBase + p); padPos[p] = -nudgeBeat; padAt[p] = e.clock.load(); e.wake();
         const double len = src.bars * barLen();
         for (auto& n : src.notes) if (n.start < len && audible(n.track)) {
             setup(n.track);
@@ -1452,17 +1481,21 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         padTick.startTimer(5); return true;
     }
     void padRun() {
-        const double ms = Time::getMillisecondCounterHiRes(), step = (ms - padMs) * e.tempo / 60000.0; padMs = ms;
+        const int64 target = e.clock.load() + lead(); perBeat = samplesPerBeat(e.tempo);
         for (int p = 0; p < numPads; ++p) {
-            const double before = padPos[p]; padPos[p] += step;
             bool active = false; for (auto& n : padNotes) active = active || n.pad == p;
-            if (active) for (auto& c : secs[numSec + p].events) if ((c.start > before || before == 0) && c.start <= padPos[p]) playCtl(c);
-        }
-        for (int i = (int) padNotes.size(); --i >= 0;) {
-            auto& n = padNotes[(size_t) i];
-            if (!n.on && padPos[n.pad] >= n.start) { n.on = true; e.cNote(n.track, n.key, n.vel / 127.0f); }
-            else if (n.on && padPos[n.pad] >= n.end) { e.cNote(n.track, n.key, 0); const int t = n.track; padNotes.erase(padNotes.begin() + i);
-                bool more = false; for (auto& m : padNotes) more = more || m.track == t; if (!more) e.ctrlReset(t); }
+            if (!active) continue;
+            const double before = padPos[p], to = before + (double) (target - padAt[p]) / perBeat;
+            base = padAt[p]; baseBeat = before; padPos[p] = to; padAt[p] = target;
+            for (auto& c : secs[numSec + p].events) if (c.start > before && c.start <= to && !isPerc(c.track) && audible(c.track)) e.schedule(atBeat(c.start), Engine::dueCtl, c.track, c.type, (float) c.val);
+            for (int i = (int) padNotes.size(); --i >= 0;) {
+                auto& n = padNotes[(size_t) i];
+                if (n.pad != p) continue;
+                if (!n.on && to >= n.start) { n.on = true; e.schedule(atBeat(n.start), Engine::dueOn, n.track, n.key, n.vel / 127.0f); }
+                if (n.on && to >= n.end) { const int t = n.track; const int64 at = atBeat(n.end);
+                    e.schedule(at, Engine::dueOff, t, n.key, 0.0f); padNotes.erase(padNotes.begin() + i);
+                    bool more = false; for (auto& m : padNotes) more = more || m.track == t; if (!more) e.schedule(at, Engine::dueReset, t, 0, 0.0f); }
+            }
         }
         if (padNotes.empty()) padTick.stopTimer();
     }
@@ -1479,10 +1512,11 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     void liveSelect(int i) {
         if (i >= 8 && i < 16) liveVar = i;
         if (running && i < numSec && secs[i].onBar) {   // On bar: langsung pindah, posisi ketukan diteruskan
-            liveSilence(); livePos = std::fmod(livePos, secs[i].bars * barLen()); liveSec = i; liveNext = -1; }
+            const double heard = jmax(0.0, livePos - (double) (liveAt - e.clock.load()) / samplesPerBeat(e.tempo));
+            liveSilence(); livePos = std::fmod(heard, secs[i].bars * barLen()) - nudgeBeat; liveAt = e.clock.load(); liveSec = i; liveNext = -1; }
         else if (running) liveNext = i; else liveSec = i;
     }
-    void liveSilence() { for (auto& v : voices) e.cNote(v.track, v.key, 0); voices.clear(); for (int t = 0; t < tracks; ++t) e.ctrlReset(t); }
+    void liveSilence() { for (auto& v : voices) e.cNote(v.track, v.key, 0); voices.clear(); for (int t = 0; t < tracks; ++t) { e.flush(t); e.ctrlReset(t); } }
     // track "Inherit Chord" mengikuti chord tangan kiri dan TRANS
     int liveKey(const CNote& n) {
         if (strip(n.track)->cta.getSelectedId() != 2) return n.key;
@@ -1500,27 +1534,37 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         return jlimit(0, 127, key);
     }
     bool isBass(int t) const { return t == 1 || strip(t)->name.getText().containsIgnoreCase("bass"); }
-    void followChord() {   // nada bass yang masih berbunyi langsung ikut saat chord diganti
+    void dropDone() {   // not yang Note Off-nya sudah lewat
+        const int64 now = e.clock.load();
+        voices.erase(std::remove_if(voices.begin(), voices.end(), [now](const Voice& v) { return v.offAt >= 0 && v.offAt <= now; }), voices.end());
+    }
+    // chord diganti: not yang belum berbunyi langsung pakai chord baru; bass yang sedang berbunyi ikut pindah
+    void followChord() {
         const int now = e.root + 16 * e.type + 256 * (e.bassNote + 1) + 65536 * (e.trans + 12);
         if (now == chordSeen) return;
         chordSeen = now;
-        for (auto& v : voices) if (isBass(v.track)) {
+        for (auto& v : voices) {
             const int k = liveKey(v.src);
-            if (k != v.key) { e.cNote(v.track, v.key, 0); e.cNote(v.track, k, v.src.vel / 127.0f); v.key = k; }
+            if (k == v.key) continue;
+            if (e.retune(v.id, k, true)) v.key = k;
+            else if (isBass(v.track)) { e.cNote(v.track, v.key, 0); e.cNote(v.track, k, v.src.vel / 127.0f); e.retune(v.id, k, false); v.key = k; }
         }
     }
-    void liveEvents(double from, double to) {
-        for (auto& c : secs[liveSec].events) if (c.start > from && c.start <= to) playCtl(c);
-        for (int i = (int) voices.size(); --i >= 0;)
-            if (voices[(size_t) i].end <= to) { e.cNote(voices[(size_t) i].track, voices[(size_t) i].key, 0); voices.erase(voices.begin() + i); }
+    void liveEvents(double from, double to, double limit) {   // limit: titik pindah / akhir section
+        for (auto& c : secs[liveSec].events) if (c.start > from && c.start <= to && c.start < limit && !isPerc(c.track) && audible(c.track)) e.schedule(atBeat(c.start), Engine::dueCtl, c.track, c.type, (float) c.val);
         for (auto& n : secs[liveSec].notes)
-            if (n.start > from && n.start <= to && n.start < secs[liveSec].bars * barLen() && audible(n.track)) {
-                const int k = liveKey(n); e.cNote(n.track, k, n.vel / 127.0f); voices.push_back({ n.track, k, n.start + n.len, n });
+            if (n.start > from && n.start <= to && n.start < limit && audible(n.track)) {
+                const int k = liveKey(n), id = ++voiceId; e.schedule(atBeat(n.start), Engine::dueOn, n.track, k, n.vel / 127.0f, id); voices.push_back({ n.track, k, n.start + n.len, n, -1, id });
             }
+        for (auto& v : voices) if (v.offAt < 0 && v.end <= to) { v.offAt = atBeat(v.end); e.schedule(v.offAt, Engine::dueOff, v.track, v.key, 0.0f, v.id); }
     }
-    void liveEnter(int s) { liveSilence(); liveSec = s; liveNext = -1; livePos = 0; liveEvents(-0.001, 0.0001); }
+    void liveRelease(int64 at) {   // lepas semua not tepat di titik pindah
+        for (auto& v : voices) if (v.offAt < 0) { v.offAt = at; e.schedule(at, Engine::dueOff, v.track, v.key, 0.0f, v.id); }
+        voices.erase(std::remove_if(voices.begin(), voices.end(), [this](const Voice& v) { return v.offAt <= e.clock.load(); }), voices.end()); for (int t = 0; t < tracks; ++t) e.schedule(at, Engine::dueReset, t, 0, 0.0f);
+    }
+    void liveEnter(int s, int64 at) { liveRelease(at); liveSec = s; liveNext = -1; livePos = -nudgeBeat; liveAt = at; }
     void position(int& bar, int& beat, int& total) const {
-        const double b = barLen(), p = running ? livePos : 0.0;
+        const double b = barLen(), p = running ? jmax(0.0, livePos) : 0.0;
         total = jmax(1, (int) std::ceil(secs[liveSec].bars - 0.01));
         bar = jlimit(1, total, (int) (p / b) + 1); beat = (int) std::fmod(p, b) + 1;
     }
@@ -1529,19 +1573,25 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
             if (running) { running = false; liveSilence(); liveNext = -1; if (liveSec < 8 || liveSec > 15) liveSec = liveVar; }
             return;
         }
-        const double ms = Time::getMillisecondCounterHiRes();
-        if (!running) { running = true; liveMs = ms; liveEnter(liveSec); return; }
-        followChord();
-        const double len = secs[liveSec].bars * barLen(), bar = barLen();
-        const double to = jmin(len, livePos + (ms - liveMs) * e.tempo / 60000.0); liveMs = ms;
-        const bool newBar = std::floor(to / bar) > std::floor(livePos / bar);
-        if (liveNext >= 0 && (newBar || to >= len)) { liveEnter(liveNext); return; }
-        if (to < len) { liveEvents(livePos, to); livePos = to; return; }
-        const int dest = secs[liveSec].dest;
-        if (dest >= 2) liveEnter(dest - 2);
-        else if (dest == 1) liveEnter(liveVar);
-        else if (liveSec >= 21) { liveSec = liveVar; running = false; liveSilence(); e.stop(); }
-        else liveEnter(liveSec >= 8 && liveSec < 16 ? liveSec : liveVar);
+        const int64 now = e.clock.load(), target = now + lead();
+        if (!running) { running = true; liveEnter(liveSec, now); }
+        dropDone(); followChord();
+        perBeat = samplesPerBeat(e.tempo);
+        if (now - liveAt > (int64) e.sampleRate()) liveAt = now;
+        for (int guard = 0; guard < 64 && liveAt < target; ++guard) {
+            const double bar = barLen(), len = secs[liveSec].bars * bar;
+            const double end = liveNext >= 0 ? jmin(len, jmax(1.0, std::ceil(livePos / bar)) * bar) : len;
+            const double to = livePos + (double) (target - liveAt) / perBeat;
+            base = liveAt; baseBeat = livePos;
+            if (to < end) { liveEvents(livePos, to, end); livePos = to; liveAt = target; continue; }
+            liveEvents(livePos, end, end);
+            const int64 at = atBeat(end); const int dest = secs[liveSec].dest;
+            if (liveNext >= 0) liveEnter(liveNext, at);
+            else if (dest >= 2) liveEnter(dest - 2, at);
+            else if (dest == 1) liveEnter(liveVar, at);
+            else if (liveSec >= 21) { liveRelease(at); liveSec = liveVar; running = false; e.stop(); return; }
+            else liveEnter(liveSec >= 8 && liveSec < 16 ? liveSec : liveVar, at);
+        }
     }
     void layoutMixer() {
         for (int i = 0; i < strips.size(); ++i) strip(i)->setBounds(i * 214, 0, 210, 150);
@@ -1645,7 +1695,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     void setDraw(bool d) { drawMode = d; tool[0].setToggleState(!d, dontSendNotification); tool[1].setToggleState(d, dontSendNotification); }
     void focus(int i) {   // section aktif berganti, blok not tetap
         const bool changed = i != cur;
-        if (changed) { recording.clear(); silence(); pos = 0; }
+        if (changed) { recording.clear(); silence(); restart(0.0); }
         cur = i; if (i < numSec) lastSec = i;
         for (int k = 0; k < numSec; ++k) secB[k].setToggleState(k == i, dontSendNotification);
         for (int k = 0; k < numPads; ++k) padB[k].setToggleState(numSec + k == i, dontSendNotification);
@@ -1825,7 +1875,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     void seek(double beat) {   // loncat ke garis grid yang diklik
         const double q = snapLen();
         const double p = jlimit(0.0, jmax(0.0, length() - q), std::floor(beat / q) * q);
-        if (playing) { silence(); recording.clear(); advance(p - 0.001, p + 0.0001); e.head.ppq = p; }
+        if (playing) { silence(); recording.clear(); restart(p); e.head.ppq = p; }
         pos = p; grid.repaint(); ruler.repaint();
     }
     void clearSel() { for (auto& s : secs) for (auto& n : s.notes) n.sel = false; }
@@ -1864,10 +1914,15 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         m.addItem("Buka folder di Explorer", [this] { if (current.existsAsFile()) current.revealToUser(); else { targetDir().createDirectory(); targetDir().revealToUser(); } });
         m.showMenuAsync(PopupMenu::Options().withTargetComponent(toFolder));
     }
+    void selectAll() {   // semua not track ini di SELURUH section (PAD berdiri sendiri)
+        clearSel();
+        for (int i = 0; i < numAll; ++i) if (cur >= numSec ? i == cur : i < numSec) for (auto& n : secs[i].notes) n.sel = n.track == track;
+        grid.repaint();
+    }
     void editMenu(double at) {   // klik kanan
         PopupMenu m, up, down, semi, trans; const double to = std::floor(at / snapLen()) * snapLen();
         const bool any = anySel();
-        m.addItem("Select All", [this] { for (auto& n : sec().notes) n.sel = n.track == track; grid.repaint(); });
+        m.addItem("Select All", [this] { selectAll(); });
         m.addItem("Copy", any, false, [this] { copySel(); });
         m.addItem("Paste", [this, to] { paste(to); });
         m.addItem("Delete", any, false, [this] { deleteSel(); });
@@ -1884,6 +1939,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         const int c = k.getKeyCode();
         if (k == KeyPress('z', ModifierKeys::commandModifier, 0)) { undo(); return true; }
         if (k == KeyPress('c', ModifierKeys::commandModifier, 0)) { copySel(); return true; }
+        if (k == KeyPress('a', ModifierKeys::commandModifier, 0)) { selectAll(); return true; }
         if (k == KeyPress('v', ModifierKeys::commandModifier, 0)) { paste(pos); return true; }   // di garis merah
         if (c == KeyPress::spaceKey) { if (playing) stopPlay(); else tool[4].onClick(); return true; }
         if ((c == 'R' || c == 'r') && !k.getModifiers().isCommandDown() && !k.getModifiers().isAltDown()) { tool[3].setToggleState(!tool[3].getToggleState(), dontSendNotification); return true; }
@@ -1910,20 +1966,45 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         grid.repaint();
     }
     void silence() { kb.allNotesOff(2); for (int t = 0; t < slots; ++t) e.cOff(t); }
+    // not dijadwalkan sedikit di depan; thread audio yang menentukan waktu tepatnya
+    static constexpr double nudgeBeat = 1.0e-6;
+    double cursor = 0.0, baseBeat = 0.0, perBeat = 1.0; int64 sched = 0, base = 0; bool looped = false;
+    int64 lead() const { return (int64) (0.06 * e.sampleRate()); }
+    double samplesPerBeat(double bpm) const { return e.sampleRate() * 60.0 / jmax(1.0, bpm); }
+    int64 atBeat(double b) const { return base + (int64) std::llround((b - baseBeat) * perBeat); }
+    void restart(double from) { cursor = from - nudgeBeat; sched = e.clock.load(); pos = from; looped = false; }
     void stopPlay() { stopTimer(); if (!playing) pos = 0; playing = false; recording.clear(); silence(); grid.repaint(); ruler.repaint(); }
     void advance(double from, double to) {
-        for (auto& c : sec().events) if (c.start > from && c.start <= to) playCtl(c);
+        const double len = length();
+        for (auto& c : sec().events) if (c.start > from && c.start <= to && c.start < len && !isPerc(c.track) && audible(c.track)) e.schedule(atBeat(c.start), Engine::dueCtl, c.track, c.type, (float) c.val);
         for (auto& n : sec().notes) {
-            if (n.start + n.len > from && n.start + n.len <= to) { e.cNote(n.track, n.key, 0); if (n.track == track) kb.noteOff(2, n.key, 0.0f); }
-            if (n.start > from && n.start <= to && n.start < length() && audible(n.track)) { e.cNote(n.track, n.key, n.vel / 127.0f); if (n.track == track) kb.noteOn(2, n.key, n.vel / 127.0f); }
+            if (n.start >= len) continue;
+            if (n.start > from && n.start <= to && audible(n.track)) { e.schedule(atBeat(n.start), Engine::dueOn, n.track, n.key, n.vel / 127.0f); if (n.track == track) kb.noteOn(2, n.key, n.vel / 127.0f); }
+            const double end = jmin(len, n.start + n.len);
+            if (end > from && end <= to) { e.schedule(atBeat(end), Engine::dueOff, n.track, n.key, 0.0f); if (n.track == track) kb.noteOff(2, n.key, 0.0f); }
         }
-        if (tool[2].getToggleState() && std::floor(to) > std::floor(from))
-            e.cNote(maxTracks, std::fmod(std::floor(to), barLen()) < 0.01 ? 76 : 77, 0.9f);
+        if (tool[2].getToggleState())
+            for (double b = std::floor(from) + 1.0; b <= to && b < len; b += 1.0)
+                e.schedule(atBeat(b), Engine::dueOn, maxTracks, std::fmod(b, barLen()) < 0.01 ? 76 : 77, 0.9f);
     }
     void timerCallback() override {
-        const double ms = Time::getMillisecondCounterHiRes(), next = pos + (ms - lastMs) * tempo.getValue() / 60000.0; lastMs = ms;
-        advance(pos, jmin(next, length())); pos = next;
-        if (pos >= length()) { silence(); pos = 0; advance(-0.001, 0.0001); }   // loop
+        const int64 now = e.clock.load(), target = now + lead();
+        const double len = length(); perBeat = samplesPerBeat(tempo.getValue());
+        if (now - sched > (int64) e.sampleRate()) sched = now;
+        for (int guard = 0; guard < 64 && sched < target; ++guard) {
+            const double to = cursor + (double) (target - sched) / perBeat;
+            base = sched; baseBeat = cursor;
+            if (to < len) { advance(cursor, to); cursor = to; sched = target; }
+            else {   // loop: sisa waktu diteruskan, tidak dibuang
+                advance(cursor, len); sched = atBeat(len);
+                if (cur >= numSec) e.schedule(sched, Engine::dueReset, padBase + cur - numSec, 0, 0.0f);
+                else for (int t = 0; t < tracks; ++t) e.schedule(sched, Engine::dueReset, t, 0, 0.0f);
+                cursor = -nudgeBeat; looped = true;
+            }
+        }
+        double heard = cursor - (double) (sched - now) / perBeat;   // posisi yang sedang terdengar
+        if (heard < 0.0) heard = looped ? heard + len : 0.0;
+        pos = jlimit(0.0, len, heard);
         grid.repaint(); ruler.repaint();
     }
     void handleNoteOn(MidiKeyboardState*, int ch, int key, float vel) override {
