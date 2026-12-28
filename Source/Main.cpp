@@ -1905,6 +1905,8 @@ struct Canvas : Component, private Timer {
         setWantsKeyboardFocus(true);
         skinNo = 1;   // hanya skin hitam
         loadMap(false); loadMap(true);
+        const auto xy = StringArray::fromTokens(file("PCAArtPos.txt").loadFileAsString(), false);
+        if (xy.size() == 2) artPos = { jlimit(490, 1326, xy[0].getIntValue()), jlimit(44, 186, xy[1].getIntValue()) };
         page = false;
         btn("FILE", { 8, 2, 90, 34 }, [this] { fileMenu(); });
         btn("MIDI LEARN", { 1648, 2, 100, 34 }, [this] { openLearn(true); });
@@ -2092,7 +2094,21 @@ struct Canvas : Component, private Timer {
         warmBanks();        // sisanya menyusul
     }
 
+    Rectangle<int> artBox() const { return { artPos.x, artPos.y, 210, 140 }; }
+    void mouseDrag(const MouseEvent& ev) override {
+        if (!draggingArt || ev.eventComponent != this) return;
+        const auto p = ev.getPosition() - artGrab;
+        artPos = { jlimit(490, 490 + 1046 - 210, p.x), jlimit(44, 44 + 282 - 140, p.y) };
+        repaint();
+    }
+    void mouseUp(const MouseEvent& ev) override {
+        if (!draggingArt || ev.eventComponent != this) return;
+        draggingArt = false;
+        file("PCAArtPos.txt").replaceWithText(String(artPos.x) + " " + String(artPos.y));
+    }
     void mouseDown(const MouseEvent& ev) override {
+        if (ev.eventComponent == this && !creator && !ev.mods.isPopupMenu() && artImage.isValid() && artBox().contains(ev.getPosition())) {
+            draggingArt = true; artGrab = ev.getPosition() - artPos; }
         for (int i = 0; i < 3; ++i) if (ev.eventComponent == partB[i] && ev.mods.isPopupMenu()) pickInstrument(i);
         for (int i = 0; i < 16; ++i) if (ev.eventComponent == bankB[i] && ev.mods.isPopupMenu()) {   // klik kanan angka bank = edit nama
             select(i); nameBox->setBounds(bankB[i]->getBounds()); nameBox->setVisible(true); nameBox->toFront(false); nameBox->showEditor(); }
@@ -2127,8 +2143,8 @@ struct Canvas : Component, private Timer {
         }
         const File art = maker && (isLive() || styleName.isEmpty()) ? maker->pictureFile : File();
         if (art.getFullPathName() != artPath) { artPath = art.getFullPathName(); artImage = art.existsAsFile() ? ImageFileFormat::loadFrom(art) : Image(); }
-        if (artImage.isValid()) {   // 20% lebar panel tengah, di bawah tombol skin
-            const Rectangle<int> box(1316, 84, 210, 140);
+        if (artImage.isValid()) {   // bisa digeser dengan drag mouse di dalam layar tengah
+            const Rectangle<int> box = artBox();
             g.setColour(Colours::black.withAlpha(0.75f)); g.fillRoundedRectangle(box.toFloat(), 6.0f);
             g.drawImageWithin(artImage, box.getX() + 4, box.getY() + 4, box.getWidth() - 8, box.getHeight() - 8, RectanglePlacement::centred);
             g.setColour(Colours::white.withAlpha(0.7f)); g.drawRoundedRectangle(box.toFloat(), 6.0f, 1.5f);
@@ -2175,6 +2191,7 @@ struct Canvas : Component, private Timer {
     }
 private:
     SplitKeys keyboard { e }; SplitHandle splitHandle { keyboard };
+    Point<int> artPos { 1316, 84 }, artGrab; bool draggingArt = false;
     TextButton* bankB[16] {}; Label* nameBox = nullptr; Label ghost; int current = 0;
     static constexpr int numBankSets = 32, numBars = 40, numActions = 50;
     TextButton *resetT, *stopB, *panicB, *partsB[25] {};
@@ -2512,12 +2529,12 @@ private:
                 if (n.contains(f.getFileNameWithoutExtension().toLowerCase())) { picture = ImageFileFormat::loadFrom(f); break; }
         }
         g.setGradientFill(ColourGradient(Colour::fromHSV(hue, 0.85f, 0.2f, 1.0f), 1562, 50, Colour::fromHSV(hue + 0.12f, 0.6f, 0.6f, 1.0f), 1892, 192, false));
-        g.fillRoundedRectangle(1562.0f, 38.0f, 330.0f, 138.0f, 6.0f);
+        g.fillRoundedRectangle(1562.0f, 44.0f, 330.0f, 132.0f, 6.0f);
         // nama di bawah gambar, supaya gambar tidak tertutup
         g.setColour(Colours::white); g.setFont(FontOptions(13.0f, Font::bold));
         g.drawText(title, 1612, 177, 230, 18, Justification::centred);
         if (picture.isValid()) {   // gambar ditampilkan utuh (tidak dipotong)
-            g.drawImage(picture, Rectangle<float>(1562.0f, 38.0f, 330.0f, 138.0f), RectanglePlacement::stretchToFit);
+            g.drawImage(picture, Rectangle<float>(1562.0f, 44.0f, 330.0f, 132.0f), RectanglePlacement::stretchToFit);
             return;
         }
         Path p;
