@@ -10,6 +10,7 @@ extern "C" __declspec(dllimport) void* __stdcall GetCurrentProcess();
 extern "C" __declspec(dllimport) int __stdcall TerminateProcess(void*, unsigned int);
 extern "C" __declspec(dllimport) int __stdcall OpenClipboard(void*);
 extern "C" __declspec(dllimport) int __stdcall CloseClipboard();
+extern "C" __declspec(dllimport) int __stdcall GetClipboardFormatNameA(unsigned int, char*, int);
 extern "C" __declspec(dllimport) unsigned int __stdcall EnumClipboardFormats(unsigned int);
 extern "C" __declspec(dllimport) void* __stdcall GetClipboardData(unsigned int);
 extern "C" __declspec(dllimport) void* __stdcall GlobalLock(void*);
@@ -927,16 +928,19 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     CStrip* strip(int i) const { return i >= padBase ? padStrips[i - padBase] : strips[i]; }
     int rowH = 12;   // tinggi baris not, diubah dengan CTRL + gulir
     struct Grid : Component, FileDragAndDropTarget {
-        StyleCreator& o; Point<int> from; Rectangle<int> band; int drawing = -1, hit = -1; bool right = false, shifted = false; int resizing = 0; bool adding = false; std::vector<bool> kept; std::vector<std::pair<int, CNote>> moving;
+        StyleCreator& o; Point<int> from; Rectangle<int> band; int drawing = -1, hit = -1; bool right = false, shifted = false; int resizing = 0; bool adding = false; std::vector<bool> kept; struct Moving { int s, i; CNote was; }; std::vector<Moving> moving;
         Grid(StyleCreator& s) : o(s) {}
         const int& rowH = o.rowH;
         void mouseWheelMove(const MouseEvent& ev, const MouseWheelDetails& w) override {
-            if (ev.mods.isCtrlDown()) o.zoomRows(w.deltaY, ev.getEventRelativeTo(&o.view).y);
+            const auto local = ev.getEventRelativeTo(&o.view);
+            const float d = std::abs(w.deltaY) > 0.0f ? w.deltaY : w.deltaX;
+            if (ev.mods.isCtrlDown() && ev.mods.isShiftDown()) { if (d != 0.0f) o.zoomTime(o.ppb * (d > 0 ? 1.2 : 1.0 / 1.2), local.x); }   // zoom kiri-kanan
+            else if (ev.mods.isCtrlDown()) o.zoomRows(w.deltaY, local.y);
             else Component::mouseWheelMove(ev, w);
         }
         bool isInterestedInFileDrag(const StringArray& files) override { return files.size() > 0 && File(files[0]).hasFileExtension("mid;midi"); }
-        void filesDropped(const StringArray& files, int x, int) override { o.importMidi(File(files[0]), std::floor(x / o.ppb / o.snapLen()) * o.snapLen()); }
-        Rectangle<int> rect(const CNote& n) const { return { (int) (n.start * o.ppb), (127 - n.key) * rowH, jmax(4, (int) (n.len * o.ppb)), rowH - 1 }; }
+        void filesDropped(const StringArray& files, int x, int) override { if (o.cur < numSec) o.focus(o.secAt(x / o.ppb)); o.importMidi(File(files[0]), jmax(0.0, std::floor(o.localBeat(x) / o.snapLen()) * o.snapLen())); }
+        Rectangle<int> rect(const CNote& n, int s) const { return { (int) ((o.secStart(s) + n.start) * o.ppb), (127 - n.key) * rowH, jmax(4, (int) (n.len * o.ppb)), rowH - 1 }; }
         void paint(Graphics& g) override {
             for (int k = 0; k < 128; ++k) {
                 g.setColour(Colour(MidiMessage::isMidiNoteBlack(k) ? 0xff23262f : 0xff2d313c)); g.fillRect(0, (127 - k) * rowH, getWidth(), rowH - 1);
@@ -945,26 +949,34 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
             const double barLen = o.barLen(); double step = o.snapLen();
             while (step * o.ppb < 5) step *= 2;
             const auto clip = g.getClipBounds();
-            for (double b = std::floor(clip.getX() / o.ppb / step) * step; b * o.ppb < clip.getRight(); b += step) {
-                g.setColour(Colours::white.withAlpha(std::fmod(b, barLen) < 0.01 ? 0.6f : std::fmod(b, 1.0) < 0.01 ? 0.42f : 0.2f));
-                g.fillRect((int) (b * o.ppb), 0, 1, getHeight());
-            }
-            g.setColour(Colours::white.withAlpha(0.6f));
-            for (double b = 0; b * o.ppb < getWidth(); b += barLen) g.fillRect((int) (b * o.ppb), 0, 2, getHeight());
-            for (auto& n : o.sec().notes) {
-                if (n.track != o.track) continue;   // hanya not track yang dipilih
-                const auto r = rect(n); const float light = 0.45f + 0.55f * n.vel / 127.0f;   // makin pelan makin gelap
-                g.setColour((n.sel ? Colours::orange : Colour(0xff4cc9ff)).withMultipliedBrightness(light)); g.fillRect(r);
+            const bool pad = o.cur >= numSec;
+            for (int s = pad ? o.cur : 0; s <= (pad ? o.cur : numSec - 1); ++s) {
+                const double start = o.secStart(s), len = o.secs[s].bars * barLen;
+                const int x = (int) (start * o.ppb), end = (int) ((start + len) * o.ppb), gap = (int) (barLen * o.ppb);
+                if (x > clip.getRight()) break;
+                if (end + gap < clip.getX()) continue;
+                const double from = std::floor(jmax(0.0, clip.getX() / o.ppb - start) / step) * step;
+                for (double b = from; b < len && (start + b) * o.ppb < clip.getRight(); b += step) {
+                    const bool bar = std::fmod(b, barLen) < 0.01;
+                    g.setColour(Colours::white.withAlpha(bar ? 0.6f : std::fmod(b, 1.0) < 0.01 ? 0.42f : 0.2f));
+                    g.fillRect((int) ((start + b) * o.ppb), 0, bar ? 2 : 1, getHeight());
+                }
+                if (!pad) { g.setColour(Colours::black.withAlpha(0.45f)); g.fillRect(end, 0, gap, getHeight()); }   // jeda antar section
+                for (auto& n : o.secs[s].notes) {
+                    if (n.track != o.track || n.start >= len) continue;   // hanya not track yang dipilih
+                    const float light = 0.45f + 0.55f * n.vel / 127.0f;   // makin pelan makin gelap
+                    g.setColour((n.sel ? Colours::orange : Colour(0xff4cc9ff)).withMultipliedBrightness(light)); g.fillRect(rect(n, s));
+                }
             }
             g.setColour(Colours::white.withAlpha(0.2f)); g.fillRect(band);
-            g.setColour(Colours::red); g.fillRect((int) (o.pos * o.ppb), 0, 2, getHeight());
+            g.setColour(Colours::red); g.fillRect((int) ((o.secStart(o.cur) + o.pos) * o.ppb), 0, 2, getHeight());
         }
         // -1 tepi kiri, 1 tepi kanan, 0 bukan tepi
         int edgeAt(Point<int> p, int& index) {
             auto& v = o.sec().notes;
             for (int i = (int) v.size(); --i >= 0;) {
                 if (v[i].track != o.track) continue;
-                const auto r = rect(v[i]).expanded(2, 0);
+                const auto r = rect(v[i], o.cur).expanded(2, 0);
                 if (!r.contains(p)) continue;
                 const int zone = jlimit(2, 5, r.getWidth() / 4);
                 index = i;
@@ -972,33 +984,43 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
             }
             return 0;
         }
+        void collect() {   // semua not yang diblok, dari section mana pun
+            moving.clear();
+            for (int s = 0; s < numAll; ++s) for (int i = 0; i < (int) o.secs[s].notes.size(); ++i)
+                if (o.secs[s].notes[i].sel && o.secs[s].notes[i].track == o.track) moving.push_back({ s, i, o.secs[s].notes[i] });
+        }
         void mouseMove(const MouseEvent& ev) override {
+            if (o.cur < numSec && !ev.mods.isAnyMouseButtonDown() && o.secAt(ev.x / o.ppb) != o.cur) {
+                setMouseCursor(MouseCursor::NormalCursor); return;
+            }
             int i = -1;
             setMouseCursor(edgeAt(ev.getPosition(), i) != 0 ? MouseCursor::LeftRightResizeCursor : MouseCursor::NormalCursor);
         }
         void mouseDown(const MouseEvent& ev) override {
             o.grabKeyboardFocus();   // tombol arah menggerakkan not
             from = ev.getPosition(); drawing = -1; hit = -1; right = ev.mods.isPopupMenu(); shifted = false; moving.clear();
+            if (o.cur < numSec) o.focus(o.secAt(from.x / o.ppb));   // klik = pindah ke section itu
             auto& v = o.sec().notes;
-            for (int i = (int) v.size(); --i >= 0;) if (v[i].track == o.track && rect(v[i]).contains(from)) { hit = i; break; }
+            for (int i = (int) v.size(); --i >= 0;) if (v[i].track == o.track && rect(v[i], o.cur).contains(from)) { hit = i; break; }
             resizing = 0; adding = !right && (ev.mods.isCommandDown() || ev.mods.isShiftDown());
             if (right) return;
             if (adding) {   // CTRL / SHIFT: tambah atau lepas dari blok
                 if (hit >= 0) { v[hit].sel = !v[hit].sel; if (!v[hit].sel) hit = -1; }
-                kept.clear(); for (auto& n : v) kept.push_back(n.sel);
+                kept.clear(); for (auto& s : o.secs) for (auto& n : s.notes) kept.push_back(n.sel);
                 repaint(); return;
             }
             int edge = -1;
             if (const int side = edgeAt(from, edge); side != 0) {
                 if (!v[edge].sel) { o.clearSel(); v[edge].sel = true; }
                 hit = edge; resizing = side;
-                for (int i = 0; i < (int) v.size(); ++i) if (v[i].sel && v[i].track == o.track) moving.push_back({ i, v[i] });
+                collect();
                 repaint(); return;
             }
             if (hit >= 0) { if (!v[hit].sel) { o.clearSel(); v[hit].sel = true; repaint(); } return; }
-            if (!o.drawMode) return;
+            const double at = o.localBeat(from.x);
+            if (!o.drawMode || at < 0.0 || at >= o.length()) return;   // di jeda tidak menggambar
             o.clearSel();
-            v.push_back({ o.track, jlimit(0, 127, 127 - from.y / rowH), std::floor(from.x / o.ppb / o.snapLen()) * o.snapLen(), o.snapLen(), true, o.newVel });
+            v.push_back({ o.track, jlimit(0, 127, 127 - from.y / rowH), std::floor(at / o.snapLen()) * o.snapLen(), o.snapLen(), true, o.newVel });
             drawing = (int) v.size() - 1; o.blip(v.back().key, v.back().vel); repaint();
         }
         void mouseDrag(const MouseEvent& ev) override {
@@ -1007,45 +1029,51 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
                 if (!ev.mouseWasDraggedSinceMouseDown()) return;
                 if (!shifted) { o.silence(); shifted = true; }
                 const double q = o.snapLen(); double d = (ev.x - from.x) / o.ppb;
-                if (!ev.mods.isAltDown() && hit >= 0) for (auto& m : moving) if (m.first == hit) {   // tepi yang ditarik menempel ke grid
-                    const double edge = m.second.start + (resizing > 0 ? m.second.len : 0.0);
+                if (!ev.mods.isAltDown() && hit >= 0) for (auto& m : moving) if (m.s == o.cur && m.i == hit) {   // tepi yang ditarik menempel ke grid
+                    const double edge = m.was.start + (resizing > 0 ? m.was.len : 0.0);
                     d = std::round((edge + d) / q) * q - edge;
                 }
-                for (auto& m : moving) if (m.first < (int) v.size()) {
-                    auto& n = v[m.first]; const auto& was = m.second; const double shortest = jmin(q, was.len), end = was.start + was.len;
+                for (auto& m : moving) if (m.i < (int) o.secs[m.s].notes.size()) {
+                    auto& n = o.secs[m.s].notes[m.i]; const auto& was = m.was; const double shortest = jmin(q, was.len), end = was.start + was.len;
                     if (resizing > 0) n.len = jmax(shortest, was.len + d);
                     else { n.start = jlimit(0.0, end - shortest, was.start + d); n.len = end - n.start; }
                 }
             }
-            else if (drawing >= 0 && !right) { auto& n = v[drawing]; const double q = o.snapLen(); n.len = jmax(q, std::ceil((ev.x / o.ppb - n.start) / q) * q); }
+            else if (drawing >= 0 && !right) { auto& n = v[drawing]; const double q = o.snapLen(); n.len = jmax(q, std::ceil((o.localBeat(ev.x) - n.start) / q) * q); }
             else if (!right && hit >= 0) { if (ev.mouseWasDraggedSinceMouseDown()) drag(ev); }
             else if ((right || adding || !o.drawMode) && ev.mouseWasDraggedSinceMouseDown()) {   // blok not
                 band = Rectangle<int>(from, ev.getPosition()).expanded(1);
-                for (int i = 0; i < (int) v.size(); ++i)
-                    v[i].sel = (adding && i < (int) kept.size() && kept[(size_t) i]) || (v[i].track == o.track && band.intersects(rect(v[i])));
+                size_t k = 0;
+                for (int s = 0; s < numAll; ++s) for (auto& n : o.secs[s].notes) {
+                    const bool shown = o.cur < numSec ? s < numSec : s == o.cur;
+                    n.sel = (adding && k < kept.size() && kept[k]) || (shown && n.track == o.track && n.start < o.secs[s].bars * o.barLen() && band.intersects(rect(n, s)));
+                    ++k;
+                }
             }
             repaint();
         }
         void drag(const MouseEvent& ev) {   // geser semua not yang diblok
             auto& v = o.sec().notes;
-            if (moving.empty()) {
-                v[hit].sel = true;
-                for (int i = 0; i < (int) v.size(); ++i) if (v[i].sel) moving.push_back({ i, v[i] });
+            if (moving.empty()) { v[hit].sel = true; collect(); }
+            const Moving* lead = nullptr;
+            double first = 1.0e9, last = 1.0e9; int low = 127, high = 0;
+            const double q = o.snapLen();
+            for (auto& m : moving) {
+                if (m.s == o.cur && m.i == hit) lead = &m;
+                first = jmin(first, m.was.start); low = jmin(low, m.was.key); high = jmax(high, m.was.key);
+                last = jmin(last, jmax(0.0, o.secs[m.s].bars * o.barLen() - m.was.start - jmin(q, m.was.len)));   // tidak keluar dari section
             }
-            double first = 1.0e9; int low = 127, high = 0;
-            for (auto& m : moving) { first = jmin(first, m.second.start); low = jmin(low, m.second.key); high = jmax(high, m.second.key); }
-            const double q = o.snapLen(); double dx = 0.0;
+            if (lead == nullptr) return;
+            double dx = 0.0;
             if (std::abs(ev.x - from.x) >= 4) {   // geser naik/turun saja tidak mengubah posisi waktu
                 dx = (ev.x - from.x) / o.ppb;
-                if (!ev.mods.isAltDown()) for (auto& m : moving) if (m.first == hit)   // ALT = geser bebas
-                    dx = std::round((m.second.start + dx) / q) * q - m.second.start;
+                if (!ev.mods.isAltDown()) dx = std::round((lead->was.start + dx) / q) * q - lead->was.start;   // ALT = geser bebas
             }
-            dx = jmax(-first, dx);
+            dx = jlimit(-first, last, dx);
             const int dy = jlimit(-low, 127 - high, from.y / rowH - (int) std::floor(ev.y / (double) rowH));
             const int before = v[hit].key;
-            const int newKey = jlimit(0, 127, moving.front().second.key + dy); const double newStart = moving.front().second.start + dx;
-            if (!shifted && (newKey != moving.front().second.key || newStart != moving.front().second.start)) { o.silence(); shifted = true; }
-            for (auto& m : moving) if (m.first < (int) v.size()) { v[m.first].start = m.second.start + dx; v[m.first].key = m.second.key + dy; }
+            if (!shifted && (dy != 0 || dx != 0.0)) { o.silence(); shifted = true; }
+            for (auto& m : moving) if (m.i < (int) o.secs[m.s].notes.size()) { auto& n = o.secs[m.s].notes[m.i]; n.start = m.was.start + dx; n.key = m.was.key + dy; }
             if (v[hit].key != before && !o.playing) o.blip(v[hit].key, v[hit].vel);
         }
         void mouseUp(const MouseEvent& ev) override {
@@ -1054,10 +1082,10 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
                 auto& v = o.sec().notes;
                 if (right) {
                     if (hit >= 0 && !v[hit].sel) { o.clearSel(); v[hit].sel = true; }
-                    o.editMenu(from.x / o.ppb);
+                    o.editMenu(jmax(0.0, o.localBeat(from.x)));
                 } else if (!adding) {
                     if (o.drawMode) { if (hit >= 0 && hit < (int) v.size()) { v.erase(v.begin() + hit); o.silence(); } }
-                    else { o.clearSel(); if (hit >= 0) v[hit].sel = true; else o.seek(from.x / o.ppb); }   // klik kosong: pilih posisi awal play
+                    else { o.clearSel(); if (hit >= 0) v[hit].sel = true; else o.seek(o.localBeat(from.x)); }   // klik kosong: pilih posisi awal play
                 }
             }
             hit = -1; repaint();
@@ -1129,10 +1157,10 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     }
     Slider gridScroll { Slider::LinearHorizontal, Slider::NoTextBox };
     std::function<void()> onBack; File current, saveDir; String lastXml;
-    CSection secs[numAll]; std::vector<CNote> clip;
+    CSection secs[numAll]; std::vector<CNote> clip; std::vector<int> clipAt;   // clipAt: jarak section dari section pertama
     int cur = 0, track = 0, tracks = 8, lastClick = -1, newVel = 100; std::map<int, int> recVel; double ppb = 100, pos = 0, lastMs = 0; bool drawMode = true, playing = false;
     Label title; Slider tempo { Slider::IncDecButtons, Slider::TextBoxLeft }, zoom { Slider::LinearHorizontal, Slider::NoTextBox }, keyScroll { Slider::LinearVertical, Slider::NoTextBox };
-    ComboBox meter, root, snap, barBox; double shownLen = 0.0; Slider velBox { Slider::IncDecButtons, Slider::TextBoxLeft }; TextButton toFolder { "KE" };
+    ComboBox meter, root, snap, barBox; Slider velBox { Slider::IncDecButtons, Slider::TextBoxLeft }; TextButton toFolder { "KE" };
     TextButton save { "SIMPAN" }, open { "BUKA" }, preview { "PREVIEW" }, plus { "+" }, minus { "-" };
     TextButton tool[6] { TextButton(String::fromUTF8("\xe2\x86\x96 SELECT")), TextButton(String::fromUTF8("\xe2\x9c\x8e DRAW")), TextButton("METRONOME"), TextButton("RECORD"), TextButton("PLAY"), TextButton("STOP") };
     TextButton undoB { String::fromUTF8("\xe2\x86\xb6 UNDO") };
@@ -1140,128 +1168,40 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     struct RollView : Viewport { std::function<void()> moved; void visibleAreaChanged(const Rectangle<int>&) override { if (moved) moved(); } };
     struct Ruler : Component {
         StyleCreator& o; Ruler(StyleCreator& s) : o(s) {}
-        void mouseDown(const MouseEvent& ev) override { o.grabKeyboardFocus(); o.seek((ev.x + o.view.getViewPositionX()) / o.ppb); }
-        void paint(Graphics& g) override {
-            g.fillAll(Colour(0xff111111)); g.setFont(FontOptions(13.0f));
-            const double bar = o.barLen() * o.ppb; const int x0 = o.view.getViewPositionX();
-            for (int b = (int) (x0 / bar); b * bar - x0 < getWidth() && b * o.barLen() < o.length(); ++b) {
-                const int x = (int) (b * bar) - x0;
-                g.setColour(Colours::white);
-                g.fillRect(x, 0, 1, getHeight()); g.drawText(String(b + 1), x + 4, 0, 40, getHeight(), Justification::left);
-            }
-            g.setColour(Colours::red); g.fillRect((int) (o.pos * o.ppb) - x0 - 3, 0, 8, getHeight() / 2);
-        }
-    };
-    // ---- SEMUA TRACK: baris = track, kolom = section (Intro 1 s/d End 4) ----
-    struct Overview : Component, FileDragAndDropTarget {
-        StyleCreator& o; Point<int> a, b;   // x = section, y = track (sudut blok)
-        struct Cell { double bars; std::vector<CNote> notes; std::vector<CEvent> events; };
-        std::vector<Cell> block; int bw = 0, bh = 0;
-        static constexpr int left = 100, top = 26;
-        Overview(StyleCreator& s) : o(s) {}
-        float cw() const { return (getWidth() - left) / (float) numSec; }
-        float rh() const { return (getHeight() - top) / (float) o.tracks; }
-        Point<int> cellAt(int x, int y) const { return { jlimit(0, numSec - 1, (int) ((x - left) / cw())), jlimit(0, o.tracks - 1, (int) ((y - top) / rh())) }; }
-        Rectangle<int> sel() const { return { jmin(a.x, b.x), jmin(a.y, b.y), std::abs(a.x - b.x) + 1, std::abs(a.y - b.y) + 1 }; }
-        void paint(Graphics& g) override {
-            g.fillAll(Colour(0xff1b1e27)); g.setFont(FontOptions(13.0f, Font::bold));
-            for (int c = 0; c < numSec; ++c) {
-                const float x = left + c * cw();
-                g.setColour(Colour(0xffc04b4b)); g.fillRect(x + 1, 1.0f, cw() - 2, top - 3.0f);
-                g.setColour(Colours::white); g.drawText(secName(c), (int) x, 0, (int) cw(), top - 2, Justification::centred);
-            }
-            for (int t = 0; t < o.tracks; ++t) {
-                const float y = top + t * rh();
-                g.setColour(Colours::white); g.drawText(o.strips[t]->name.getText(), 4, (int) y, left - 8, (int) rh(), Justification::centredLeft);
-                for (int c = 0; c < numSec; ++c) {
-                    const Rectangle<float> r(left + c * cw() + 1, y + 1, cw() - 2, rh() - 2);
-                    const bool on = sel().contains(c, t);
-                    g.setColour(Colour(on ? 0xff2860a8 : 0xff17595c)); g.fillRect(r);
-                    const double len = o.secs[c].bars * o.barLen();
-                    int low = 127, high = 0;
-                    for (auto& n : o.secs[c].notes) if (n.track == t) { low = jmin(low, n.key); high = jmax(high, n.key); }
-                    g.setColour(Colour(0xffff9138));
-                    for (auto& n : o.secs[c].notes) if (n.track == t && n.start < len)
-                        g.fillRect(r.getX() + (float) (n.start / len) * r.getWidth(),
-                                   r.getBottom() - 3 - (n.key - low) / (float) jmax(12, high - low) * (r.getHeight() - 5),
-                                   jmax(1.5f, (float) (jmin(n.len, len - n.start) / len) * r.getWidth()), 2.0f);
-                }
-            }
-        }
+        static constexpr int head = 13;   // tinggi baris nama section
         void mouseDown(const MouseEvent& ev) override {
             o.grabKeyboardFocus();
-            const auto p = cellAt(ev.x, ev.y);
-            if (ev.mods.isPopupMenu()) { if (!sel().contains(p)) a = b = p; repaint(); menu(); return; }
-            if (ev.y < top) { a = { p.x, 0 }; b = { p.x, o.tracks - 1 }; }            // klik judul: seluruh section
-            else if (ev.x < left) { a = { 0, p.y }; b = { numSec - 1, p.y }; }        // klik nama: seluruh track
-            else { b = p; if (!ev.mods.isShiftDown()) a = p; }
-            repaint();
+            const double t = (ev.x + o.view.getViewPositionX()) / o.ppb;
+            if (o.cur < numSec) o.focus(o.secAt(t));
+            if (ev.y >= head) { o.seek(t - o.secStart(o.cur)); return; }
+            // klik judul merah: blok semua not track ini di section itu (CTRL/SHIFT = tambah)
+            if (!ev.mods.isCommandDown() && !ev.mods.isShiftDown()) o.clearSel();
+            for (auto& n : o.sec().notes) if (n.track == o.track) n.sel = true;
+            o.seek(0.0);
         }
-        void mouseDrag(const MouseEvent& ev) override {
-            if (ev.mods.isPopupMenu() || ev.getMouseDownX() < left || ev.getMouseDownY() < top) return;
-            b = cellAt(ev.x, ev.y); repaint();
-        }
-        void mouseDoubleClick(const MouseEvent& ev) override { if (ev.x >= left && ev.y >= top) open(); }
-        void open() { const auto p = b; setVisible(false); o.select(p.x); o.pick(p.y); }
-        void copy() {
-            const auto r = sel(); block.clear(); bw = r.getWidth(); bh = r.getHeight();
-            for (int t = r.getY(); t < r.getBottom(); ++t)
-                for (int c = r.getX(); c < r.getRight(); ++c) {
-                    Cell cell { o.secs[c].bars, {}, {} };
-                    for (auto& n : o.secs[c].notes) if (n.track == t) cell.notes.push_back(n);
-                    for (auto& ev : o.secs[c].events) if (ev.track == t) cell.events.push_back(ev);
-                    block.push_back(std::move(cell));
+        void paint(Graphics& g) override {
+            g.fillAll(Colour(0xff1b1e27));
+            const int x0 = o.view.getViewPositionX(), rest = getHeight() - head;
+            const double bar = o.barLen();
+            const bool pad = o.cur >= numSec;
+            for (int s = pad ? o.cur : 0; s <= (pad ? o.cur : numSec - 1); ++s) {
+                const double start = o.secStart(s), len = o.secs[s].bars * bar;
+                const int x = roundToInt(start * o.ppb) - x0, w = roundToInt(len * o.ppb);
+                if (x > getWidth()) break;
+                if (x + w + bar * o.ppb < 0) continue;
+                g.setColour(Colour(s == o.cur ? 0xffe06666 : 0xff9c4a4a)); g.fillRect(x + 1, 0, w - 2, head - 1);
+                g.setColour(Colours::white); g.setFont(FontOptions(11.0f, Font::bold));
+                g.drawText(secName(s), x, 0, w, head, Justification::centred);
+                g.setFont(FontOptions(10.0f));
+                for (int b = 0; b * bar < len; ++b) {
+                    const int bx = x + roundToInt(b * bar * o.ppb), bw = roundToInt(jmin(bar, len - b * bar) * o.ppb);
+                    g.setColour(Colour(0xffcfe3df)); g.fillRect(bx + 1, head, bw - 2, rest);
+                    g.setColour(Colours::black); g.drawText("Measure " + String(b + 1), bx, head, bw, rest, Justification::centred);
                 }
-            SystemClipboard::copyTextToClipboard("V Arranger: blok");
+            }
+            g.setColour(Colours::red); g.fillRect((int) ((o.secStart(o.cur) + o.pos) * o.ppb) - x0 - 3, 0, 8, head);
         }
-        void erase(int c, int t) {
-            auto& n = o.secs[c].notes; n.erase(std::remove_if(n.begin(), n.end(), [t](const CNote& x) { return x.track == t; }), n.end());
-            auto& e2 = o.secs[c].events; e2.erase(std::remove_if(e2.begin(), e2.end(), [t](const CEvent& x) { return x.track == t; }), e2.end());
-        }
-        void remove() {
-            o.commit(); o.silence(); const auto r = sel();
-            for (int t = r.getY(); t < r.getBottom(); ++t) for (int c = r.getX(); c < r.getRight(); ++c) erase(c, t);
-            repaint();
-        }
-        void paste() {
-            o.commit(); o.silence(); const auto r = sel();
-            if (const auto f = midiOnClipboard(); f.existsAsFile()) { import(f, r.getPosition()); return; }
-            if (block.empty()) return;
-            const int w = jmax(bw, r.getWidth()), h = jmax(bh, r.getHeight());   // blok kecil diulang mengisi pilihan
-            std::bitset<numSec> empty; for (int c = 0; c < numSec; ++c) empty[(size_t) c] = o.secs[c].notes.empty();
-            for (int y = 0; y < h && r.getY() + y < o.tracks; ++y)
-                for (int x = 0; x < w && r.getX() + x < numSec; ++x) {
-                    const int c = r.getX() + x, t = r.getY() + y;
-                    const auto& src = block[(size_t) ((y % bh) * bw + x % bw)];
-                    erase(c, t);
-                    if (src.notes.empty() && src.events.empty()) continue;
-                    o.secs[c].bars = empty[(size_t) c] ? src.bars : jmax(o.secs[c].bars, src.bars);
-                    for (auto n : src.notes) { n.track = t; n.sel = false; o.secs[c].notes.push_back(n); }
-                    for (auto ev : src.events) { ev.track = t; o.secs[c].events.push_back(ev); }
-                }
-            o.fit(); repaint();
-        }
-        void import(const File& f, Point<int> p) { a = b = p; o.select(p.x); o.pick(p.y); o.importMidi(f, 0.0); repaint(); }
-        bool isInterestedInFileDrag(const StringArray& files) override { return files.size() > 0 && File(files[0]).hasFileExtension("mid;midi"); }
-        void filesDropped(const StringArray& files, int x, int y) override { o.commit(); import(File(files[0]), cellAt(x, y)); }
-        void menu() {
-            PopupMenu m;
-            m.addItem("Copy  (Ctrl+C)", [this] { copy(); });
-            m.addItem("Paste  (Ctrl+V)", [this] { paste(); });
-            m.addItem("Delete", [this] { remove(); });
-            m.addSeparator();
-            m.addItem("Buka di grid", [this] { open(); });
-            m.showMenuAsync({});
-        }
-        bool key(const KeyPress& k) {
-            if (k == KeyPress('c', ModifierKeys::commandModifier, 0)) copy();
-            else if (k == KeyPress('v', ModifierKeys::commandModifier, 0)) paste();
-            else if (k.getKeyCode() == KeyPress::deleteKey || k.getKeyCode() == KeyPress::backspaceKey) remove();
-            else if (k.getKeyCode() == KeyPress::returnKey) open();
-            return true;
-        }
-    } over { *this };
-    TextButton allB { "SEMUA TRACK" };
+    };
     Grid grid { *this }; RollView view; Ruler ruler { *this }; Viewport mixView; Component mixer; OwnedArray<CStrip> strips;
     MidiKeyboardState kb;
     struct Keys : Component {
@@ -1330,7 +1270,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         silence(); grid.drawing = grid.hit = -1; grid.resizing = 0; grid.moving.clear();
         last = std::move(history.back()); history.pop_back();
         for (int i = 0; i < numAll; ++i) { secs[i].bars = last[(size_t) i].bars; secs[i].notes = last[(size_t) i].notes; }
-        clearSel(); fit(); over.repaint();
+        clearSel(); fit();
     }
     void zoomRows(float delta, int y) {   // zoom atas-bawah, not di bawah mouse tetap di tempat
         if (delta == 0.0f) return;
@@ -1347,6 +1287,16 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     double barLen() const { const String m = meter.getText(); return m.getIntValue() * 4.0 / jmax(1, m.fromFirstOccurrenceOf("/", false, false).getIntValue()); }
     double snapLen() const { return 4.0 / jmax(1, snap.getSelectedId()); }
     double length() { return sec().bars * barLen(); }
+    // ---- satu timeline: semua section berjajar, jeda 1 bar di antaranya ----
+    double secStart(int i) const {
+        double t = 0.0;
+        if (i < numSec) for (int k = 0; k < i; ++k) t += (secs[k].bars + 1.0) * barLen();
+        return t;   // PAD berdiri sendiri
+    }
+    int secAt(double t) const { int s = 0; while (s < numSec - 1 && t >= secStart(s + 1)) ++s; return s; }
+    double total() const { return cur >= numSec ? secs[cur].bars * barLen() : secStart(numSec - 1) + secs[numSec - 1].bars * barLen(); }
+    double localBeat(int x) const { return x / ppb - secStart(cur); }   // x di grid -> ketukan di section aktif
+    bool anySel() const { for (auto& s : secs) for (auto& n : s.notes) if (n.sel) return true; return false; }
 
     StyleCreator(Engine& en) : e(en) {
         setSize(1900, 872);
@@ -1375,7 +1325,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         barBox.onChange = [this] { setBars(cur, barBox.getText().replaceCharacter(',', '.').getDoubleValue()); };
         for (int d = 1; d <= 128; d *= 2) snap.addItem(d == 1 ? String("Grid 1") : "Grid 1/" + String(d), d);
         snap.setSelectedId(16); addAndMakeVisible(snap); snap.setBounds(1570, 58, 140, 38); snap.onChange = [this] { grid.repaint(); };
-        zoom.setRange(40, 800, 1); zoom.setValue(ppb); zoom.setBounds(1220, 62, 260, 30); zoom.onValueChange = [this] { ppb = zoom.getValue(); fit(); };
+        zoom.setRange(8, 800, 1); zoom.setValue(ppb); zoom.setBounds(1220, 62, 260, 30); zoom.onValueChange = [this] { zoomTime(zoom.getValue(), 0); };
         tool[0].onClick = [this] { setDraw(false); }; tool[1].onClick = [this] { setDraw(true); };
         tool[2].setClickingTogglesState(true); tool[3].setClickingTogglesState(true);
         tool[4].onClick = [this] { silence(); playing = true; if (pos >= length()) pos = 0; lastMs = Time::getMillisecondCounterHiRes(); advance(pos - 0.001, pos + 0.0001); startTimer(5); };
@@ -1383,19 +1333,19 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         for (int i = 0; i < numSec; ++i) {
             addAndMakeVisible(secB[i]); secB[i].setButtonText(secName(i)); secB[i].setBounds(10 + i * 1880 / numSec, 108, 73, 32);
             secB[i].setTriggeredOnMouseDown(true);
-            secB[i].onClick = [this, i] { const bool menu = ModifierKeys::currentModifiers.isPopupMenu(); over.setVisible(false); select(i); if (menu) sectionMenu(i); };
+            secB[i].onClick = [this, i] { const bool menu = ModifierKeys::currentModifiers.isPopupMenu();  select(i); if (menu) sectionMenu(i); };
         }
         for (int i = 0; i < numPads; ++i) {
             addAndMakeVisible(padB[i]); padB[i].setButtonText(secName(numSec + i)); padB[i].setBounds(1150 + i * 94, 8, 90, 36);
             padB[i].setWantsKeyboardFocus(false); padB[i].setTriggeredOnMouseDown(true);
-            padB[i].onClick = [this, i] { const bool menu = ModifierKeys::currentModifiers.isPopupMenu(); over.setVisible(false); select(numSec + i);
+            padB[i].onClick = [this, i] { const bool menu = ModifierKeys::currentModifiers.isPopupMenu();  select(numSec + i);
                 if (menu) sectionMenu(numSec + i);
                 else if (!playPad(i)) { const int keys4[] = { 49, 39, 54, 56 }; e.pad(keys4[i]); } };
         }
         addChildComponent(toStyle); toStyle.setBounds(10, 108, 160, 32); toStyle.setWantsKeyboardFocus(false); toStyle.onClick = [this] { select(lastSec); };
         padTick.f = [this] { padRun(); };
         view.setViewedComponent(&grid, false); view.setScrollBarsShown(true, false, false, true); view.setBounds(86, 166, 1804, 480);
-        addAndMakeVisible(ruler); ruler.setBounds(86, 144, 1804, 22);
+        addAndMakeVisible(ruler); ruler.setBounds(86, 141, 1804, 25);
         view.moved = [this] { ruler.repaint(); keys.repaint();
             keyScroll.setValue(1.0 - view.getViewPositionY() / (double) jmax(1, grid.getHeight() - view.getMaximumVisibleHeight()), dontSendNotification);
             gridScroll.setValue(view.getViewPositionX() / (double) jmax(1, grid.getWidth() - view.getMaximumVisibleWidth()), dontSendNotification); };
@@ -1413,7 +1363,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         velBox.setTextBoxStyle(Slider::TextBoxLeft, false, 70, 26); velBox.setBounds(948, 673, 182, 26);   // tengah bawah grid
         velBox.onValueChange = [this] {
             newVel = roundToInt(velBox.getValue());
-            for (auto& n : sec().notes) if (n.sel) n.vel = newVel;
+            for (auto& s : secs) for (auto& n : s.notes) if (n.sel) n.vel = newVel;
             grid.repaint(); };
         // tombol arah hanya untuk not: slider dan viewport tidak boleh mengambil fokus keyboard
         setWantsKeyboardFocus(true);
@@ -1421,13 +1371,6 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
             c->setWantsKeyboardFocus(false);
         kb.addListener(this);
         setDraw(true); select(0); resetHistory();
-        addChildComponent(over); over.setBounds(10, 144, 1880, 524);
-        addAndMakeVisible(allB); allB.setBounds(10, 58, 150, 38); allB.setWantsKeyboardFocus(false);
-        allB.onClick = [this] {
-            if (over.isVisible()) { over.setVisible(false); return; }
-            if (cur >= numSec) select(lastSec);
-            over.a = over.b = { cur, jmin(track, tracks - 1) };
-            over.setVisible(true); over.toFront(false); grabKeyboardFocus(); };
         view.setViewPosition(0, (127 - 72) * rowH);
         lastXml = makeXml()->toString();
         midiPoll.f = [this] { pollMidi(); keys.refresh(); syncVel(); commit(); }; midiPoll.startTimer(20);
@@ -1700,22 +1643,31 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         Timer::callAfterDelay(200, [safe, t, key] { if (safe) safe->e.cNote(t, key, 0); });
     }
     void setDraw(bool d) { drawMode = d; tool[0].setToggleState(!d, dontSendNotification); tool[1].setToggleState(d, dontSendNotification); }
-    void select(int i) {
-        if (i != cur) { clearSel(); silence(); pos = 0; }
-        cur = i; if (i < numSec) lastSec = i; for (int k = 0; k < numSec; ++k) secB[k].setToggleState(k == i, dontSendNotification);
+    void focus(int i) {   // section aktif berganti, blok not tetap
+        const bool changed = i != cur;
+        if (changed) { recording.clear(); silence(); pos = 0; }
+        cur = i; if (i < numSec) lastSec = i;
+        for (int k = 0; k < numSec; ++k) secB[k].setToggleState(k == i, dontSendNotification);
         for (int k = 0; k < numPads; ++k) padB[k].setToggleState(numSec + k == i, dontSendNotification);
+        if (changed) { barBox.setText(barText(sec().bars), dontSendNotification); ruler.repaint(); grid.repaint(); }
+    }
+    void select(int i) {   // tombol section: pindah dan gulir ke section itu
+        if (i != cur) clearSel();
+        focus(i);
         if (i >= numSec) { const int t = padBase + i - numSec; pick(t); setup(t); }
         else if (track >= padBase) pick(lastTrack);
         padView(); fit();
+        view.setViewPosition(roundToInt(secStart(cur) * ppb), view.getViewPositionY());
     }
     void fit() {
-        if (length() != shownLen) {   // section pendek dibuat memenuhi layar
-            shownLen = length();
-            ppb = jlimit(100.0, 800.0, view.getMaximumVisibleWidth() / shownLen);
-            zoom.setValue(ppb, dontSendNotification);
-        }
         barBox.setText(barText(sec().bars), dontSendNotification);
-        grid.setSize(roundToInt(length() * ppb), 128 * rowH); grid.repaint(); ruler.repaint();
+        grid.setSize(jmax(view.getMaximumVisibleWidth(), roundToInt(total() * ppb)), 128 * rowH); grid.repaint(); ruler.repaint();
+    }
+    void zoomTime(double value, int anchor) {   // zoom kiri-kanan, titik di bawah mouse tetap
+        const double at = (view.getViewPositionX() + anchor) / ppb;
+        ppb = jlimit(8.0, 800.0, value); zoom.setValue(ppb, dontSendNotification);
+        fit();
+        view.setViewPosition(roundToInt(at * ppb) - anchor, view.getViewPositionY());
     }
     static String barText(double v) { return v == std::floor(v) ? String((int) v) : String(v); }
     void setBars(int i, double v) {
@@ -1785,9 +1737,13 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         fit();
     }
     void copySel() {
-        std::vector<CNote> picked; for (auto& n : sec().notes) if (n.sel) picked.push_back(n);
+        std::vector<CNote> picked; std::vector<int> at; int first = -1;
+        for (int s = 0; s < numAll; ++s) for (auto& n : secs[s].notes) if (n.sel) {
+            if (first < 0) first = s;
+            picked.push_back(n); at.push_back(s - first);
+        }
         if (picked.empty()) return;
-        clip = std::move(picked);
+        clip = std::move(picked); clipAt = std::move(at);
         SystemClipboard::copyTextToClipboard("V Arranger: not");   // menggantikan file yang disalin sebelumnya
     }
     // file .mid yang disalin di Explorer (Ctrl+C), atau alamat filenya berupa teks
@@ -1828,19 +1784,43 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         const File f(text);
         return f.existsAsFile() && f.hasFileExtension("mid;midi") ? f : File();
     }
+    static String clipboardInfo() {   // daftar format yang ada di clipboard, untuk mencari sebab gagal paste
+        StringArray names;
+       #if JUCE_WINDOWS
+        if (OpenClipboard(nullptr)) {
+            for (unsigned int f = EnumClipboardFormats(0); f != 0; f = EnumClipboardFormats(f)) {
+                char n[128] {};
+                names.add(GetClipboardFormatNameA(f, n, 127) > 0 ? String(n) : "format " + String((int) f));
+            }
+            CloseClipboard();
+        }
+       #endif
+        return names.isEmpty() ? String("(kosong)") : names.joinIntoString("\n");
+    }
     void paste(double at) {
         if (const File f = midiOnClipboard(); f.existsAsFile()) { importMidi(f, at); return; }
-        if (clip.empty()) return;
-        double first = 1.0e9, end = 0; for (auto& n : clip) first = jmin(first, n.start);
+        if (clip.empty() || SystemClipboard::getTextFromClipboard() != "V Arranger: not") {   // clipboard berisi hal lain
+            AlertWindow::showMessageBoxAsync(MessageBoxIconType::InfoIcon, "Paste",
+                "Tidak ada data MIDI yang bisa dibaca di clipboard Windows.\n\nIsi clipboard saat ini:\n" + clipboardInfo());
+            return;
+        }
+        double first = 1.0e9; for (size_t i = 0; i < clip.size(); ++i) if (clipAt[i] == 0) first = jmin(first, clip[i].start);
         clearSel();
-        for (auto n : clip) { n.start += at - first; n.track = track; n.sel = true; end = jmax(end, n.start + n.len); sec().notes.push_back(n); }
-        if (end > length()) sec().bars = std::ceil(end / barLen() - 0.01);
-        fit(); grid.repaint();
+        for (size_t i = 0; i < clip.size(); ++i) {
+            const int s = cur + clipAt[i];
+            if (clipAt[i] != 0 && s >= numSec) continue;
+            auto n = clip[i];
+            if (clipAt[i] == 0) n.start += at - first;   // section berikutnya memakai posisi aslinya
+            n.track = track; n.sel = true; secs[s].notes.push_back(n);
+            const double end = n.start + n.len;
+            if (end > secs[s].bars * barLen()) secs[s].bars = std::ceil(end / barLen() - 0.01);
+        }
+        fit();
     }
     void deleteSel() {
-        auto& v = sec().notes;
         grid.drawing = grid.hit = -1; grid.resizing = 0; grid.moving.clear();
-        v.erase(std::remove_if(v.begin(), v.end(), [](const CNote& n) { return n.sel; }), v.end()); silence(); grid.repaint();
+        for (auto& s : secs) s.notes.erase(std::remove_if(s.notes.begin(), s.notes.end(), [](const CNote& n) { return n.sel; }), s.notes.end());
+        silence(); grid.repaint();
     }
     void seek(double beat) {   // loncat ke garis grid yang diklik
         const double q = snapLen();
@@ -1851,7 +1831,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     void clearSel() { for (auto& s : secs) for (auto& n : s.notes) n.sel = false; }
     void syncVel() {   // panel menampilkan velocity not yang diblok
         int v = newVel;
-        for (auto& n : sec().notes) if (n.sel) { v = n.vel; break; }
+        for (auto& s : secs) for (auto& n : s.notes) if (n.sel) { v = n.vel; break; }
         velBox.setValue(v, dontSendNotification);
     }
     static File styleRoot() { return docs().getChildFile("V Arranger/Style"); }
@@ -1886,7 +1866,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     }
     void editMenu(double at) {   // klik kanan
         PopupMenu m, up, down, semi, trans; const double to = std::floor(at / snapLen()) * snapLen();
-        bool any = false; for (auto& n : sec().notes) any = any || n.sel;
+        const bool any = anySel();
         m.addItem("Select All", [this] { for (auto& n : sec().notes) n.sel = n.track == track; grid.repaint(); });
         m.addItem("Copy", any, false, [this] { copySel(); });
         m.addItem("Paste", [this, to] { paste(to); });
@@ -1906,28 +1886,27 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         if (k == KeyPress('c', ModifierKeys::commandModifier, 0)) { copySel(); return true; }
         if (k == KeyPress('v', ModifierKeys::commandModifier, 0)) { paste(pos); return true; }   // di garis merah
         if (c == KeyPress::spaceKey) { if (playing) stopPlay(); else tool[4].onClick(); return true; }
-        if (over.isVisible()) return over.key(k);
         if ((c == 'R' || c == 'r') && !k.getModifiers().isCommandDown() && !k.getModifiers().isAltDown()) { tool[3].setToggleState(!tool[3].getToggleState(), dontSendNotification); return true; }
         if (c == KeyPress::backspaceKey || c == KeyPress::deleteKey) { deleteSel(); return true; }
         const int dx = c == KeyPress::leftKey ? -1 : c == KeyPress::rightKey ? 1 : 0;
         int dy = c == KeyPress::upKey ? 1 : c == KeyPress::downKey ? -1 : 0;
         if (dx == 0 && dy == 0) return false;
         double first = 1.0e9; int low = 127, high = 0;
-        for (auto& n : sec().notes) if (n.sel) { first = jmin(first, n.start); low = jmin(low, n.key); high = jmax(high, n.key); }
+        for (auto& s : secs) for (auto& n : s.notes) if (n.sel) { first = jmin(first, n.start); low = jmin(low, n.key); high = jmax(high, n.key); }
         if (first >= 1.0e9) return true;
         const double move = jmax(-first, dx * snapLen());   // bentuk blok tetap saat mentok di tepi
         dy = jlimit(-low, 127 - high, dy);
         silence();
         int heard = -1, vel = 100;
-        for (auto& n : sec().notes) if (n.sel) { n.start += move; n.key += dy; if (heard < 0) { heard = n.key; vel = n.vel; } }
+        for (auto& s : secs) for (auto& n : s.notes) if (n.sel) { n.start += move; n.key += dy; if (heard < 0) { heard = n.key; vel = n.vel; } }
         if (dy != 0 && !playing) blip(heard, vel);
         grid.repaint();
         return true;
     }
     void transpose(int by) {   // not yang dipilih; jika tidak ada, semua not di track ini
-        bool any = false; for (auto& n : sec().notes) any = any || n.sel;
+        const bool any = anySel();
         silence();
-        for (auto& n : sec().notes) if (any ? n.sel : n.track == track) n.key = jlimit(0, 127, n.key + by);
+        for (int s = 0; s < numAll; ++s) for (auto& n : secs[s].notes) if (any ? n.sel : s == cur && n.track == track) n.key = jlimit(0, 127, n.key + by);
         grid.repaint();
     }
     void silence() { kb.allNotesOff(2); for (int t = 0; t < slots; ++t) e.cOff(t); }
