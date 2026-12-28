@@ -601,7 +601,7 @@ struct Silver : LookAndFeel_V4 {
         g.fillRoundedRectangle(r, 5);
         if (b.getProperties().contains("lamp")) { g.setColour(b.getToggleState() ? Colour(0xff1470ff) : Colour(0xffe01818)); g.fillEllipse(8, r.getCentreY() - 7, 14, 14); }
         g.setColour(Colour(b.getToggleState() ? 0xff1e88ff : 0xff6e6e6e));
-        g.drawRoundedRectangle(r, 5, b.getToggleState() ? 3.0f : 1.0f);
+        g.drawRoundedRectangle(r, 5, b.getToggleState() ? 1.2f : 1.0f);
     }
     void drawButtonText(Graphics& g, TextButton& b, bool, bool) override {
         g.setColour(Colour(b.getProperties().contains("skin") ? skins[(int) b.getProperties()["skin"]].text : skin().text)); g.setFont(FontOptions(b.getProperties().contains("small") ? 11.0f : 17.0f));
@@ -611,8 +611,8 @@ struct Silver : LookAndFeel_V4 {
                           const Slider::SliderStyle st, Slider& s) override {
         if (s.getProperties().contains("scroll")) {   // slider geser tipis mixer
             const float tw = w * 0.5f, tx = x + (float) (s.valueToProportionOfLength(s.getValue()) * (w - tw));
-            g.setColour(Colours::black.withAlpha(0.35f)); g.fillRoundedRectangle((float) x, y + h * 0.5f - 3, (float) w, 6.0f, 3.0f);
-            g.setColour(Colour(0xff1e88ff)); g.fillRoundedRectangle(tx, y + h * 0.5f - 4, tw, 8.0f, 4.0f);
+            g.setColour(Colours::black.withAlpha(0.35f)); g.fillRoundedRectangle((float) x, y + h * 0.5f - 1, (float) w, 2.0f, 1.0f);
+            g.setColour(Colour(0xff1e88ff)); g.fillRoundedRectangle(tx, y + h * 0.5f - 1.5f, tw, 3.0f, 1.5f);
             return;
         }
         if (!s.isVertical()) { LookAndFeel_V4::drawLinearSlider(g, x, y, w, h, pos, lo, hi, st, s); return; }
@@ -819,7 +819,7 @@ struct LearnBox : Component {
     String title;
     void paint(Graphics& g) override {
         g.setColour(Colour(skin().panel)); g.fillRoundedRectangle(getLocalBounds().toFloat(), 8);
-        g.setColour(Colour(0xff1e88ff)); g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(1), 8, 2);
+        g.setColour(Colour(0xff1e88ff)); g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(1), 8, 1.0f);
         g.setColour(Colour(skin().ink)); g.setFont(FontOptions(18.0f, Font::bold));
         g.drawText(title, 14, 8, getWidth() - 300, 34, Justification::left);
     }
@@ -829,7 +829,7 @@ struct PopPanel : Component {
     String title; StringArray marks;
     void paint(Graphics& g) override {
         g.setColour(Colour(skin().panel)); g.fillRoundedRectangle(getLocalBounds().toFloat(), 8);
-        g.setColour(Colour(0xff1e88ff)); g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(1), 8, 2);
+        g.setColour(Colour(0xff1e88ff)); g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(1), 8, 1.0f);
         g.setColour(Colour(skin().ink)); g.setFont(FontOptions(15.0f, Font::bold));
         g.drawText(title, 0, 4, getWidth(), 18, Justification::centred);
         for (int i = 0; i < marks.size(); ++i) g.drawText(marks[i], 8 + i * 66, 24, 66, 16, Justification::centred);
@@ -2140,7 +2140,7 @@ struct Canvas : Component, private Timer {
         drawPosition(g);
         g.setFont(FontOptions(17.0f));
         g.setColour(Colours::white); g.fillRoundedRectangle(16.0f, 386.0f, 100.0f, 56.0f, 5.0f);
-        g.setColour(Colour(0xff1e88ff)); g.drawRoundedRectangle(16.0f, 386.0f, 100.0f, 56.0f, 5.0f, 2.0f);
+        g.setColour(Colour(0xff1e88ff)); g.drawRoundedRectangle(16.0f, 386.0f, 100.0f, 56.0f, 5.0f, 1.0f);
         g.setColour(Colour(0xff111111)); g.setFont(FontOptions(13.0f, Font::bold));
         g.drawText("SPLIT POINT", 16, 392, 100, 18, Justification::centred);
         g.setFont(FontOptions(20.0f, Font::bold));
