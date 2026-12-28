@@ -36,6 +36,46 @@ static bool describe(VST3PluginFormat& vst3, const String& path, PluginDescripti
     return false;
 }
 
+// MASTER: pemoles suara akhir -> EQ, stereo lebar, kompresor, saturasi hangat, limiter
+struct Master {
+    bool on = true; float warm = 0.4f, clear = 0.4f, width = 0.3f, glue = 0.3f;   // 0..1
+    IIRFilter f[2][5], side; double rate = 44100; float env = 0.0f, lim = 1.0f;
+    void update() {
+        auto gain = [](float db) { return Decibels::decibelsToGain(db); };
+        for (auto& c : f) {
+            c[0].setCoefficients(IIRCoefficients::makeHighPass(rate, 28.0));                                  // buang gemuruh
+            c[1].setCoefficients(IIRCoefficients::makeLowShelf(rate, 110.0, 0.7, gain(5.0f * warm)));         // tebal
+            c[2].setCoefficients(IIRCoefficients::makePeakFilter(rate, 320.0, 1.0, gain(-3.0f * clear)));     // kurangi keruh
+            c[3].setCoefficients(IIRCoefficients::makePeakFilter(rate, 3200.0, 0.8, gain(1.5f * clear)));     // jelas
+            c[4].setCoefficients(IIRCoefficients::makeHighShelf(rate, 9000.0, 0.7, gain(4.0f * clear)));      // berkilau
+        }
+        side.setCoefficients(IIRCoefficients::makeHighPass(rate, 150.0));   // bass tetap di tengah
+    }
+    void prepare(double r) { rate = r; update(); for (auto& c : f) for (auto& x : c) x.reset(); side.reset(); env = 0.0f; lim = 1.0f; }
+    void process(float* l, float* r, int n) {
+        if (!on) return;
+        for (auto& x : f[0]) x.processSamples(l, n);
+        for (auto& x : f[1]) x.processSamples(r, n);
+        const float att = 1.0f - std::exp(-1.0f / (float) (0.02 * rate)), rel = 1.0f - std::exp(-1.0f / (float) (0.2 * rate));
+        const float slope = 1.0f - 1.0f / (1.0f + 2.0f * glue), makeup = Decibels::decibelsToGain(4.0f * glue);
+        const float threshold = Decibels::decibelsToGain(-18.0f), drive = 0.1f + 0.7f * warm;
+        for (int i = 0; i < n; ++i) {
+            const float mid = 0.5f * (l[i] + r[i]);
+            float s = 0.5f * (l[i] - r[i]);
+            s += side.processSingleSampleRaw(s) * 0.6f * width;
+            float a = mid + s, b = mid - s;
+            const float level = jmax(std::abs(a), std::abs(b));
+            env += (level - env) * (level > env ? att : rel);
+            const float g = (env > threshold ? std::pow(env / threshold, -slope) : 1.0f) * makeup;
+            a = std::tanh(a * g * drive) / drive;
+            b = std::tanh(b * g * drive) / drive;
+            const float peak = jmax(std::abs(a), std::abs(b)), need = peak > 0.97f ? 0.97f / peak : 1.0f;
+            lim = need < lim ? need : lim + (need - lim) * rel;
+            l[i] = a * lim; r[i] = b * lim;
+        }
+    }
+};
+
 class Engine : public AudioIODeviceCallback {
 public:
     MidiMessageCollector collector;
@@ -58,6 +98,11 @@ public:
     std::vector<int> mapped, midiHits; bool midiLearning = false;   // dijaga oleh lock
     IIRFilter eqFilter[2][6]; float eqDb[6] {};
     float fadeGain = 1.0f, fadeStep = 0.0f;
+    Master master;
+    void setMaster(bool active, float warm, float clear, float width, float glue) {
+        const ScopedLock l(lock);
+        master.on = active; master.warm = warm; master.clear = clear; master.width = width; master.glue = glue; master.update();
+    }
     void updateEq() {
         for (int c = 0; c < 2; ++c) {
             const double freq[] = { 60.0, 150.0, 400.0, 1000.0, 3500.0, 10000.0 };
@@ -288,6 +333,7 @@ public:
         const ScopedLock l(lock);
         rate = d->getCurrentSampleRate();
         updateEq();
+        master.prepare(rate);
         for (auto& c : eqFilter) for (auto& f : c) f.reset();
         collector.reset(rate);
         for (auto& f : vfx) { f.rv.setSampleRate(rate); f.rv.reset(); for (auto& d : f.d) d.assign((size_t) (rate * 0.375), 0.0f); f.p = 0; }
@@ -305,6 +351,7 @@ public:
     void audioDeviceIOCallbackWithContext(const float* const*, int, float* const* out, int chans, int n,
                                           const AudioIODeviceCallbackContext&) override {
         for (int c = 0; c < chans; ++c) FloatVectorOperations::clear(out[c], n);
+        const ScopedNoDenormals noDenormals;
         MidiBuffer midi;
         collector.removeNextBlockOfMessages(midi, n);
         keys.processNextMidiBuffer(midi, 0, n, true);
@@ -367,6 +414,7 @@ public:
             fxRun(fx[t], vbuf.getWritePointer(0), vbuf.getWritePointer(1), n);
             for (int c = 0; c < jmin(2, chans); ++c) FloatVectorOperations::addWithMultiply(out[c], vbuf.getReadPointer(c), tgain[t], n);
         }
+        if (chans > 1) master.process(out[0], out[1], n);
         bool faded = false;
         if (fadeStep != 0.0f || fadeGain < 1.0f)
             for (int i = 0; i < n; ++i) {
@@ -1969,6 +2017,24 @@ struct Canvas : Component, private Timer {
         eqBtn = btn("EQ", { 496, 50, 68, 28 }, [this] { togglePop(eqPanel); });
         eqPanel.title = "EQ STYLE"; eqPanel.marks = { "60", "150", "400", "1K", "3.5K", "10K" };
         addChildComponent(eqPanel); eqPanel.setBounds(496, 82, 412, 204);
+        masterBtn = btn("MASTER", { 568, 50, 90, 28 }, [this] { togglePop(masterPanel); });
+        masterPanel.title = "MASTER SOUND"; masterPanel.marks = { "TEBAL", "JERNIH", "LEBAR", "PADAT" };
+        addChildComponent(masterPanel); masterPanel.setBounds(568, 82, 280, 204);
+        StringArray saved; saved.addLines(file("PCAMaster.txt").loadFileAsString());
+        const bool stored = saved.size() >= 5;
+        const int preset[] = { 40, 40, 30, 30 };
+        for (int i = 0; i < 4; ++i) {
+            masterF[i] = popMaster.add(new Slider(Slider::LinearVertical, Slider::TextBoxBelow));
+            masterF[i]->setWantsKeyboardFocus(false); masterF[i]->setMouseClickGrabsKeyboardFocus(false);
+            masterF[i]->setRange(0, 100, 1); masterF[i]->setValue(stored ? saved[i + 1].getIntValue() : preset[i], dontSendNotification);
+            masterPanel.addAndMakeVisible(masterF[i]); masterF[i]->setBounds(8 + i * 66, 42, 66, 124);
+            masterF[i]->onValueChange = [this] { applyMaster(); };
+        }
+        masterOn.setClickingTogglesState(true); masterOn.setWantsKeyboardFocus(false);
+        masterOn.setToggleState(!stored || saved[0] == "1", dontSendNotification);
+        masterPanel.addAndMakeVisible(masterOn); masterOn.setBounds(8, 170, 264, 28);
+        masterOn.onClick = [this] { applyMaster(); };
+        applyMaster();
         StringArray eqSaved; eqSaved.addLines(file("PCAEq6.txt").loadFileAsString());
         for (int i = 0; i < 6; ++i) {
             const float db = eqSaved[i].getFloatValue();
@@ -2202,6 +2268,7 @@ private:
     static constexpr int numFolders = 6, maxSubs = 8;
     TextButton *folderB[numFolders] {}, *subB[maxSubs] {}, *styleB[16] {}, *eqBtn = nullptr;
     PopPanel eqPanel; OwnedArray<Slider> popEq;
+    PopPanel masterPanel; OwnedArray<Slider> popMaster; Slider* masterF[4] {}; TextButton masterOn, *masterBtn = nullptr;
     int cat = 0, sub = 0; File styleDir, styleSel, styleFiles[16];
     int pcMap[numActions] {}, midiMap[numActions] {}, waiting = -1; bool learnMidi = false;
     std::unique_ptr<LearnBox> learnBox; OwnedArray<TextButton> learnButtons;
@@ -2460,15 +2527,25 @@ private:
         }
         refreshStyles();
     }
+    void applyMaster() {
+        const bool active = masterOn.getToggleState();
+        masterOn.setButtonText(active ? "MASTER: ON" : "MASTER: OFF");
+        StringArray v { active ? "1" : "0" };
+        float x[4];
+        for (int i = 0; i < 4; ++i) { x[i] = (float) masterF[i]->getValue() / 100.0f; v.add(String(roundToInt(masterF[i]->getValue()))); }
+        e.setMaster(active, x[0], x[1], x[2], x[3]);
+        file("PCAMaster.txt").replaceWithText(v.joinIntoString("\n"));
+    }
     void closePops() {
-        eqPanel.setVisible(false);
+        eqPanel.setVisible(false); masterPanel.setVisible(false);
         if (eqBtn) eqBtn->setToggleState(false, dontSendNotification);
+        if (masterBtn) masterBtn->setToggleState(false, dontSendNotification);
     }
     void togglePop(PopPanel& p) {
         const bool open = !p.isVisible();
         closePops(); list.reset(); closeLearn();
         p.setVisible(open); if (open) p.toFront(false);
-        eqBtn->setToggleState(open, dontSendNotification);
+        (&p == &eqPanel ? eqBtn : masterBtn)->setToggleState(open, dontSendNotification);
     }
     // Latar STYLE ELEMENT / MARKER beserta nomor 1-25
     void drawStrip(Graphics& g) {
