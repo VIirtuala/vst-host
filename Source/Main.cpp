@@ -604,8 +604,8 @@ struct Silver : LookAndFeel_V4 {
         g.drawRoundedRectangle(r, 5, b.getToggleState() ? 3.0f : 1.0f);
     }
     void drawButtonText(Graphics& g, TextButton& b, bool, bool) override {
-        g.setColour(Colour(b.getProperties().contains("skin") ? skins[(int) b.getProperties()["skin"]].text : skin().text)); g.setFont(FontOptions(17.0f));
-        g.drawFittedText(b.getButtonText(), b.getLocalBounds().reduced(3), Justification::centred, 2);
+        g.setColour(Colour(b.getProperties().contains("skin") ? skins[(int) b.getProperties()["skin"]].text : skin().text)); g.setFont(FontOptions(b.getProperties().contains("small") ? 11.0f : 17.0f));
+        g.drawFittedText(b.getButtonText(), b.getLocalBounds().reduced(b.getProperties().contains("small") ? 1 : 3), Justification::centred, 2);
     }
     void drawLinearSlider(Graphics& g, int x, int y, int w, int h, float pos, float lo, float hi,
                           const Slider::SliderStyle st, Slider& s) override {
@@ -2049,11 +2049,12 @@ struct Canvas : Component, private Timer {
             b->onClick = [this, s, i] { if (isLive()) maker->liveSelect(i); else if (s < 0) soon(); else if (e.playing) e.pending = s; else e.section = s; };
             if (s >= 0) secBtn[s] = b;
         }
-        btn("EDIT", { 1564, 169, 58, 21 }, [this] {   // ganti / hapus gambar preview
+        auto* editPic = btn("EDIT", { 1566, 177, 42, 18 }, [this] {   // ganti / hapus gambar preview
             const String keepName = shownName;
             if (shownName.isEmpty() && bankPic.isNotEmpty()) pictureMenu("Gambar " + bankPic.replace("_", " "), bankPic);
             else pictureMenu(shownName.isNotEmpty() ? shownName : partName[1]);
             shownName = keepName; });
+        editPic->getProperties().set("small", true);
         page = true;
         btn("< MAIN", { 8, 2, 170, 34 }, [this] { show(false); });
         btn("Buka Style", { 16, 50, 180, 40 }, [this] { choose(currentDir(), "*.pcstyle", false, [this](File f) {
@@ -2511,12 +2512,12 @@ private:
                 if (n.contains(f.getFileNameWithoutExtension().toLowerCase())) { picture = ImageFileFormat::loadFrom(f); break; }
         }
         g.setGradientFill(ColourGradient(Colour::fromHSV(hue, 0.85f, 0.2f, 1.0f), 1562, 50, Colour::fromHSV(hue + 0.12f, 0.6f, 0.6f, 1.0f), 1892, 192, false));
-        g.fillRoundedRectangle(1562.0f, 50.0f, 330.0f, 142.0f, 6.0f);
-        if (picture.isValid()) {   // gambar memenuhi seluruh panel preview
-            { Graphics::ScopedSaveState save(g); Path clip; clip.addRoundedRectangle(1562.0f, 50.0f, 330.0f, 142.0f, 6.0f); g.reduceClipRegion(clip);
-              g.drawImage(picture, Rectangle<float>(1562.0f, 50.0f, 330.0f, 142.0f), RectanglePlacement::fillDestination); }
-            g.setColour(Colours::black.withAlpha(0.55f)); g.fillRect(1562, 168, 330, 22);
-            g.setColour(Colours::white); g.drawText(title, 1626, 167, 262, 24, Justification::centred);
+        g.fillRoundedRectangle(1562.0f, 38.0f, 330.0f, 138.0f, 6.0f);
+        // nama di bawah gambar, supaya gambar tidak tertutup
+        g.setColour(Colours::white); g.setFont(FontOptions(13.0f, Font::bold));
+        g.drawText(title, 1612, 177, 230, 18, Justification::centred);
+        if (picture.isValid()) {   // gambar ditampilkan utuh (tidak dipotong)
+            g.drawImage(picture, Rectangle<float>(1562.0f, 38.0f, 330.0f, 138.0f), RectanglePlacement::centred);
             return;
         }
         Path p;
@@ -2526,13 +2527,12 @@ private:
         else if (has("drum perc timpani")) { p.addEllipse(50, 40, 160, 60); p.addRectangle(50, 70, 160, 90); p.addEllipse(50, 130, 160, 60); }
         else { p.addRoundedRectangle(0, 60, 260, 110, 10); }
         const bool keys = !has("violin viola cello string guitar bass sax trumpet trombone brass horn tuba flute clarinet oboe piccolo drum perc timpani");
-        const auto t = AffineTransform::shear(-0.12f, 0.0f).scaled(0.45f).translated(1672, 62);
+        const auto t = AffineTransform::shear(-0.12f, 0.0f).scaled(0.45f).translated(1672, 50);
         p.setUsingNonZeroWinding(true);
         for (int d = 7; d > 0; --d) { g.setColour(Colour(0xff3a2208)); g.fillPath(p, t.translated((float) d, (float) d)); }
         g.setGradientFill(ColourGradient(Colour(0xfffff0b0), 1672, 62, Colour(0xff9a5a10), 1782, 160, false));
         g.fillPath(p, t);
         if (keys) for (int i = 0; i < 14; ++i) { g.setColour(Colours::white); Path k; k.addRectangle(14 + i * 17.0f, 110, 15, 52); g.fillPath(k, t); }
-        g.setColour(Colours::white); g.drawText(title, 1626, 166, 262, 24, Justification::centred);
     }
     void refresh(int p) {
         const char* label[] = { "LEFT", "RH 1", "RH 2" };
