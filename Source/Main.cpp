@@ -84,6 +84,31 @@ struct Master {
     }
 };
 
+// ---- EDIT DRUM: setelan tiap bagian drum ----
+struct DrumSet {
+    float vol = 0, low = 0, mid = 0, high = 0, len = 0;   // dB, dB, dB, dB, detik (0 = asli)
+    bool plain() const { return vol == 0 && low == 0 && mid == 0 && high == 0 && len == 0; }
+};
+static constexpr int drumPieces = 18;   // indeks 18 = EQ seluruh track (untuk VST)
+static const char* pieceNames[] = { "Kick", "Rimshot", "Snare", "Clap", "Tom 1", "Tom 2", "Tom 3", "Tom 4", "Tom 5", "HH Close", "HH Pedal", "HH Open", "Crash", "Ride", "Ride Bell", "Splash", "China", "Lain-lain" };
+static const int pieceKeys[] = { 36, 37, 38, 39, 50, 48, 47, 45, 41, 42, 44, 46, 49, 51, 53, 55, 52, 54 };   // nada untuk tes bunyi
+static int drumPiece(int key) {   // peta General MIDI
+    switch (key) {
+        case 35: case 36: return 0;  case 37: return 1;  case 38: case 40: return 2;  case 39: return 3;
+        case 50: return 4;  case 48: return 5;  case 47: return 6;  case 45: return 7;  case 41: case 43: return 8;
+        case 42: return 9;  case 44: return 10; case 46: return 11; case 49: case 57: return 12;
+        case 51: case 59: return 13; case 53: return 14; case 55: return 15; case 52: return 16;
+        default: return 17;
+    }
+}
+static void setTone(IIRFilter (&f)[2][3], const DrumSet& d, double rate) {
+    for (auto& c : f) {
+        c[0].setCoefficients(IIRCoefficients::makeLowShelf(rate, 200.0, 0.7, Decibels::decibelsToGain(d.low)));
+        c[1].setCoefficients(IIRCoefficients::makePeakFilter(rate, 1000.0, 0.8, Decibels::decibelsToGain(d.mid)));
+        c[2].setCoefficients(IIRCoefficients::makeHighShelf(rate, 5000.0, 0.7, Decibels::decibelsToGain(d.high)));
+    }
+}
+
 class Engine : public AudioIODeviceCallback {
 public:
     MidiMessageCollector collector;
@@ -199,6 +224,7 @@ public:
         int local = preset;
         const int b = locate(local);
         if (b != trBank[t]) { if (auto* old = trackSynth(t)) tsf_channel_note_off_all(old, 10 + t); trBank[t] = b; }
+        if (t < 16) for (int i = 0; i < drumPieces; ++i) updatePiece(t, i);
         auto* f = trackSynth(t); if (!f) return;
         if (local >= 0) tsf_channel_set_presetindex(f, 10 + t, local);
         else tsf_channel_set_presetnumber(f, 10 + t, 0, drums ? 1 : 0);
@@ -233,6 +259,41 @@ public:
         }
         due.erase(due.begin(), due.begin() + (std::ptrdiff_t) n); ofs = 0;
     }
+    // bagian drum yang diubah dibunyikan lewat salinan SoundFont sendiri supaya bisa di-EQ dan dipendekkan
+    struct Piece { tsf* syn = nullptr; int bank = -1; IIRFilter f[2][3]; int64 age = 0; };
+    Piece piece[16][drumPieces]; DrumSet drumSet[16][drumPieces + 1]; IIRFilter trackTone[16][2][3];
+    void closePiece(Piece& p) { if (p.syn) tsf_close(p.syn); p.syn = nullptr; }
+    void updatePiece(int t, int i) {
+        auto& p = piece[t][i]; const auto& d = drumSet[t][i];
+        if (d.plain() || banks.empty()) { closePiece(p); return; }
+        if (!p.syn || p.bank != trBank[t]) {
+            closePiece(p); p.bank = trBank[t]; p.syn = makeCopy(banks[(size_t) p.bank]->hand);
+            if (p.syn) tsf_channel_set_presetnumber(p.syn, 10 + t, 0, 1);
+        }
+        setTone(p.f, d, rate);
+    }
+    void setDrum(int t, int i, const DrumSet& d) {
+        const ScopedLock l(lock); drumSet[t][i] = d;
+        if (i < drumPieces) updatePiece(t, i); else setTone(trackTone[t], d, rate);
+    }
+    bool hasPiece(int t) const { if (t < 16) for (auto& p : piece[t]) if (p.syn) return true; return false; }
+    void renderPieces(int t, int len) {   // hasil ditambahkan ke mix
+        for (int i = 0; i < drumPieces; ++i) {
+            auto& p = piece[t][i]; if (!p.syn) continue;
+            const auto& d = drumSet[t][i];
+            tsf_render_float(p.syn, tmp.data(), len, 0);
+            float* c[] = { tmp.data(), tmp.data() + len };
+            for (int ch = 0; ch < 2; ++ch) for (auto& f : p.f[ch]) f.processSamples(c[ch], len);
+            const float gain = Decibels::decibelsToGain(d.vol);
+            const double limit = d.len * rate, tail = 0.08 * rate;
+            for (int n = 0; n < len; ++n) {
+                const double over = d.len > 0 ? (double) (p.age + n) - limit : 0.0;
+                const float g = gain * (over <= 0 ? 1.0f : (float) jmax(0.0, 1.0 - over / tail));
+                mix[(size_t) n] += c[0][n] * g; mix[(size_t) (len + n)] += c[1][n] * g;
+            }
+            p.age += len;
+        }
+    }
     void cEvent(int t, int type, int val) {
         const ScopedLock l(lock);
         trackControl(t, type == 0 ? MidiMessage::pitchWheel(1, val) : MidiMessage::controllerEvent(1, type == 1 ? 1 : 64, val));
@@ -251,8 +312,19 @@ public:
     void cNote(int t, int key, float vel) {
         const ScopedLock l(lock); if (banks.empty()) return;
         tsounding[t].set((size_t) key, vel > 0);
+        const int part16 = t < 16 ? drumPiece(key) : -1;
+        if (tvst[t] && vel > 0 && part16 >= 0) vel = jmin(1.0f, vel * Decibels::decibelsToGain(drumSet[t][part16].vol));   // VST: volume lewat velocity
         if (tvst[t]) { if (vel > 0 && (tSwam[t] || tCC[t] >= 0)) tmidi[t].addEvent(MidiMessage::controllerEvent(1, 11, tVal[t]), ofs); tmidi[t].addEvent(vel > 0 ? MidiMessage::noteOn(1, key, vel) : MidiMessage::noteOff(1, key), ofs); return; }
         auto* f = trackSynth(t); if (!f) return;
+        if (part16 >= 0 && piece[t][part16].syn) {
+            auto& p = piece[t][part16];
+            if (vel > 0) {
+                const int preset = tsf_channel_get_preset_index(f, 10 + t);
+                if (preset >= 0) tsf_channel_set_presetindex(p.syn, 10 + t, preset);
+                tsf_channel_set_volume(p.syn, 10 + t, tgain[t]); p.age = 0; tsf_channel_note_on(p.syn, 10 + t, key, vel);
+            } else tsf_channel_note_off(p.syn, 10 + t, key);
+            return;
+        }
         if (t == 16 && vel > 0) tsf_channel_set_presetnumber(f, 26, 0, 1);
         if (vel > 0) susHeld[t].reset((size_t) key); else if (sus[t]) { susHeld[t].set((size_t) key); return; }
         if (vel > 0) tsf_channel_note_on(f, 10 + t, key, vel); else tsf_channel_note_off(f, 10 + t, key);
@@ -266,6 +338,7 @@ public:
             tmidi[t].addEvent(MidiMessage::allNotesOff(1), 0);
         }
         tsounding[t].reset();
+        if (t < 16) for (auto& p : piece[t]) if (p.syn) tsf_note_off_all(p.syn);
         if (tvst[t]) tmidi[t].addEvent(MidiMessage::pitchWheel(1, 8192), 0);
         auto* f = trackSynth(t);
         if (f) { tsf_channel_midi_control(f, 10 + t, 64, 0); tsf_channel_note_off_all(f, 10 + t); }
@@ -369,6 +442,10 @@ public:
         master.prepare(rate);
         for (auto& c : eqFilter) for (auto& f : c) f.reset();
         collector.reset(rate);
+        for (int t = 0; t < 16; ++t) {
+            setTone(trackTone[t], drumSet[t][drumPieces], rate);
+            for (int i = 0; i < drumPieces; ++i) if (auto& p = piece[t][i]; p.syn) { tsf_set_output(p.syn, TSF_STEREO_UNWEAVED, (int) rate, -6.0f); setTone(p.f, drumSet[t][i], rate); }
+        }
         for (auto& f : vfx) { f.rv.setSampleRate(rate); f.rv.reset(); for (auto& d : f.d) d.assign((size_t) (rate * 0.375), 0.0f); f.p = 0; }
         tmp.resize(16384); mix.resize(16384);
         block = d->getCurrentBufferSizeSamples();
@@ -411,10 +488,11 @@ public:
                 for (auto& b : banks) { tsf_render_float(b->style, tmp.data(), len, 0); FloatVectorOperations::add(mix.data(), tmp.data(), len * 2); }
                 for (int c = 0; c < 2; ++c) for (auto& f : eqFilter[c]) f.processSamples(mix.data() + c * len, len);
                 addOut(mix.data());
-                for (int t = 0; t < 22; ++t) if (fx[t].own && !tvst[t]) {
+                for (int t = 0; t < 22; ++t) if (!tvst[t] && (fx[t].own || hasPiece(t))) {
                     FloatVectorOperations::clear(mix.data(), len * 2);
-                    for (auto& b : banks) if (b->fx[t]) { tsf_render_float(b->fx[t], tmp.data(), len, 0); FloatVectorOperations::add(mix.data(), tmp.data(), len * 2); }
-                    fxRun(fx[t], mix.data(), mix.data() + len, len);
+                    if (fx[t].own) for (auto& b : banks) if (b->fx[t]) { tsf_render_float(b->fx[t], tmp.data(), len, 0); FloatVectorOperations::add(mix.data(), tmp.data(), len * 2); }
+                    if (t < 16) renderPieces(t, len);
+                    if (fx[t].own) fxRun(fx[t], mix.data(), mix.data() + len, len);
                     addOut(mix.data());
                 }
             }
@@ -448,6 +526,7 @@ public:
         for (int t = 0; t < 22; ++t) if (auto* v = tvst[t]) {
             vbuf.setSize(jmax(2, v->getTotalNumInputChannels(), v->getTotalNumOutputChannels()), n, false, false, true);
             vbuf.clear(); v->processBlock(vbuf, tmidi[t]); tmidi[t].clear();
+            if (t < 16 && !drumSet[t][drumPieces].plain()) for (int c = 0; c < 2; ++c) for (auto& f : trackTone[t][c]) f.processSamples(vbuf.getWritePointer(c), n);
             fxRun(fx[t], vbuf.getWritePointer(0), vbuf.getWritePointer(1), n);
             for (int c = 0; c < jmin(2, chans); ++c) FloatVectorOperations::addWithMultiply(out[c], vbuf.getReadPointer(c), tgain[t], n);
         }
@@ -515,6 +594,7 @@ private:
         return c;
     }
     void closeBanks() {
+        for (auto& t : piece) for (auto& p : t) closePiece(p);
         for (auto& b : banks) { for (auto* t : b->fx) if (t) tsf_close(t); tsf_close(b->style); tsf_close(b->hand); }
         banks.clear();
     }
@@ -939,16 +1019,83 @@ struct CheckItem : PopupMenu::CustomComponent {
 };
 struct CStrip : Component {
     Label name; ComboBox inst, cta; TextButton efx { "ADD EFX" }, solo { "S" }, mute { "M" }; Slider vol { Slider::LinearHorizontal, Slider::NoTextBox }; Label db; Slider revK { Slider::RotaryHorizontalVerticalDrag, Slider::NoTextBox }, dlyK { Slider::RotaryHorizontalVerticalDrag, Slider::NoTextBox };
+    TextButton drumB { "EDIT DRUM" }; bool isDrum = false;
+    void setDrumMode(bool d) { isDrum = d; drumB.setVisible(d); dlyK.setVisible(!d); repaint(); }
     void paint(Graphics& g) override {
         g.fillAll(Colour(0xff111111)); g.setColour(Colours::white); g.setFont(FontOptions(12.0f));
         g.drawText("REV " + String((int) revK.getValue()), 4, 114, 60, 34, Justification::left);
-        g.drawText("DLY " + String((int) dlyK.getValue()), 108, 114, 60, 34, Justification::left);
+        if (!isDrum) g.drawText("DLY " + String((int) dlyK.getValue()), 108, 114, 60, 34, Justification::left);
     }
     void resized() override {
         const int w = getWidth() - 4;
         name.setBounds(2, 2, w, 20); inst.setBounds(2, 24, w, 20); cta.setBounds(2, 46, w, 20);
         solo.setBounds(2, 68, 24, 20); mute.setBounds(28, 68, 24, 20); db.setBounds(54, 68, w - 52, 20);
-        efx.setBounds(2, 90, w, 20); revK.setBounds(62, 113, 36, 36); dlyK.setBounds(166, 113, 36, 36);
+        efx.setBounds(2, 90, w, 20); revK.setBounds(62, 113, 36, 36); dlyK.setBounds(166, 113, 36, 36); drumB.setBounds(106, 118, getWidth() - 108, 26);
+    }
+};
+// lembar EDIT DRUM: satu kolom per bagian, berderet ke kanan
+struct DrumSheet : Component {
+    struct Column : Component {
+        TextButton name; Slider s[5]; bool tone = true;
+        void paint(Graphics& g) override {
+            g.setColour(Colour(0xff111111)); g.fillRoundedRectangle(getLocalBounds().toFloat().reduced(2.0f), 5.0f);
+            g.setColour(Colours::white); g.setFont(FontOptions(12.0f));
+            const char* label[] = { "LOW", "MID", "HIGH", "PANJANG", "VOLUME" };
+            for (int i = 0; i < 5; ++i) if (s[i].isVisible()) g.drawText(label[i], 0, 40 + i * 84, getWidth(), 14, Justification::centred);
+        }
+        void resized() override {
+            name.setBounds(4, 6, getWidth() - 8, 28);
+            for (int i = 0; i < 5; ++i) s[i].setBounds(4, 54 + i * 84, getWidth() - 8, 68);
+        }
+    };
+    OwnedArray<Column> cols; Label title; TextButton close { "TUTUP" }, reset { "RESET" };
+    DrumSet* set = nullptr; bool filling = false;
+    std::function<void(int)> changed, audition;
+    DrumSheet() {
+        addAndMakeVisible(title); addAndMakeVisible(close); addAndMakeVisible(reset);
+        close.onClick = [this] { setVisible(false); };
+        reset.onClick = [this] { if (!set) return; for (int i = 0; i <= drumPieces; ++i) { set[i] = {}; if (changed) changed(i); } load(); };
+        for (int c = 0; c <= drumPieces; ++c) {
+            auto* col = cols.add(new Column()); addAndMakeVisible(col); col->addAndMakeVisible(col->name);
+            col->name.setButtonText(c < drumPieces ? pieceNames[c] : "SEMUA (VST)");
+            col->name.onClick = [this, c] { if (c < drumPieces && audition) audition(pieceKeys[c]); };
+            for (int i = 0; i < 5; ++i) {
+                auto& k = col->s[i]; col->addAndMakeVisible(k);
+                k.setSliderStyle(Slider::RotaryHorizontalVerticalDrag); k.setTextBoxStyle(Slider::TextBoxBelow, false, 84, 18); k.setWantsKeyboardFocus(false);
+                if (i < 3) { k.setRange(-12, 12, 1); k.setDoubleClickReturnValue(true, 0); }
+                else if (i == 3) { k.setRange(0.05, 8.0, 0.05); k.setSkewFactorFromMidPoint(1.0); k.setDoubleClickReturnValue(true, 8.0);
+                    k.textFromValueFunction = [](double v) { return v >= 8.0 ? String("Asli") : String(v, 2) + " s"; }; }
+                else { k.setRange(-24, 6, 1); k.setDoubleClickReturnValue(true, 0); }
+                k.onValueChange = [this, c] { store(c); };
+            }
+        }
+    }
+    void store(int c) {
+        if (filling || !set) return;
+        auto& k = cols[c]->s; const double len = k[3].getValue();
+        set[c] = { (float) k[4].getValue(), (float) k[0].getValue(), (float) k[1].getValue(), (float) k[2].getValue(), len >= 8.0 ? 0.0f : (float) len };
+        if (changed) changed(c);
+    }
+    void load() {
+        filling = true;
+        for (int c = 0; c <= drumPieces; ++c) {
+            const auto& d = set[c]; auto& k = cols[c]->s;
+            k[0].setValue(d.low); k[1].setValue(d.mid); k[2].setValue(d.high); k[3].setValue(d.len > 0 ? d.len : 8.0); k[4].setValue(d.vol); k[3].updateText();
+        }
+        filling = false;
+    }
+    void open(DrumSet* values, const String& track, bool vst) {
+        set = values; load();
+        title.setText("EDIT DRUM - " + track + (vst ? "   (VST: per bagian hanya VOLUME; LOW/MID/HIGH di kolom SEMUA)" : "   (klik nama bagian untuk tes bunyi)"), dontSendNotification);
+        for (int c = 0; c < drumPieces; ++c) for (int i = 0; i < 4; ++i) cols[c]->s[i].setVisible(!vst);
+        cols[drumPieces]->setVisible(vst); cols[drumPieces]->s[3].setVisible(false); cols[drumPieces]->s[4].setVisible(false);
+        setVisible(true); toFront(false); repaint();
+    }
+    void paint(Graphics& g) override { g.fillAll(Colour(0xf0333849)); }
+    void resized() override {
+        title.setBounds(10, 6, getWidth() - 240, 28); reset.setBounds(getWidth() - 220, 6, 100, 28); close.setBounds(getWidth() - 110, 6, 100, 28);
+        const int w = (getWidth() - 8) / (drumPieces + 1);
+        for (int c = 0; c <= drumPieces; ++c) cols[c]->setBounds(4 + c * w, 40, w, getHeight() - 44);
     }
 };
 struct StyleCreator : Component, private Timer, private MidiKeyboardState::Listener {
@@ -1399,6 +1546,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         for (auto* c : std::initializer_list<Component*> { &view, &view.getVerticalScrollBar(), &view.getHorizontalScrollBar(), &mixView, &mixView.getHorizontalScrollBar(), &tempo, &zoom, &keyScroll, &gridScroll, &velBox, &meter, &root, &snap })
             c->setWantsKeyboardFocus(false);
         kb.addListener(this);
+        addChildComponent(sheet); sheet.setBounds(10, 144, 1880, 524);
         setDraw(true); select(0); resetHistory();
         view.setViewPosition(0, (127 - 72) * rowH);
         lastXml = makeXml()->toString();
@@ -1428,6 +1576,12 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         s->inst.setTextWhenNothingSelected("Instrument"); s->inst.onChange = [this, i] { dropVst(i); vstState[i].clear(); showNew[i] = true; setup(i); pick(i); };
         s->cta.addItem("Bypass", 1); s->cta.addItem("Inherit Chord", 2); s->cta.setSelectedId(i == 0 || i == 7 ? 1 : 2);
         s->efx.onClick = [this, i] { efxMenu(i); };
+        s->addChildComponent(s->drumB); s->drumB.setWantsKeyboardFocus(false);
+        if (i < maxTracks) {   // track drum / perkusi = yang tidak ikut chord (Bypass)
+            s->drumB.onClick = [this, i] { openDrum(i); };
+            s->cta.onChange = [s] { s->setDrumMode(s->cta.getSelectedId() == 1); };
+            s->setDrumMode(s->cta.getSelectedId() == 1);
+        }
         for (auto* k : { &s->revK, &s->dlyK }) { k->setRange(0, 100, 1); k->onValueChange = [this, s, i] {
             rev[i] = s->revK.getValue() > 0; dly[i] = s->dlyK.getValue() > 0; s->repaint(); applyFx(i); }; }
         for (auto* c : { &s->vol, &s->revK, &s->dlyK }) c->setWantsKeyboardFocus(false);
@@ -1606,6 +1760,18 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         for (int k = 0; k < padStrips.size(); ++k) padStrips[k]->name.setColour(Label::backgroundColourId, Colour(0xff1e88ff));
         for (int k = 0; k < strips.size(); ++k) strips[k]->name.setColour(Label::backgroundColourId, Colour(k == i ? 0xff1e88ff : 0xff333333));
         grid.repaint();
+    }
+    DrumSet kit[maxTracks][drumPieces + 1]; DrumSheet sheet;
+    void applyKit(int t) { for (int i = 0; i <= drumPieces; ++i) e.setDrum(t, i, kit[t][i]); }
+    void openDrum(int t) {
+        pick(t);
+        sheet.changed = [this, t](int i) { e.setDrum(t, i, kit[t][i]); };
+        sheet.audition = [this, t](int key) {
+            setup(t); e.wake(); e.cNote(t, key, 0.85f);
+            Component::SafePointer<StyleCreator> safe(this);
+            Timer::callAfterDelay(2500, [safe, t, key] { if (safe) safe->e.cNote(t, key, 0); });
+        };
+        sheet.open(kit[t], strip(t)->name.getText(), tp[t] != nullptr);
     }
     void efxMenu(int i) {
         PopupMenu m;
@@ -2029,7 +2195,9 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         for (auto* s : strips) { auto* t = x.createNewChildElement("TRACK"); t->setAttribute("name", s->name.getText()); t->setAttribute("inst", s->inst.getSelectedId()); t->setAttribute("cta", s->cta.getSelectedId()); t->setAttribute("vol", s->vol.getValue());
             const int i = strips.indexOf(s), k = s->inst.getSelectedId() - 1000;
             t->setAttribute("revAmt", s->revK.getValue()); t->setAttribute("dlyAmt", s->dlyK.getValue()); t->setAttribute("rev", rev[i]); t->setAttribute("dly", dly[i]);
-            if (isPositiveAndBelow(k, vstPaths.size())) { t->setAttribute("vst", vstPaths[k]); t->setAttribute("state", vstState[i]); } }
+            if (isPositiveAndBelow(k, vstPaths.size())) { t->setAttribute("vst", vstPaths[k]); t->setAttribute("state", vstState[i]); }
+            for (int q = 0; q <= drumPieces; ++q) if (const auto& d = kit[i][q]; !d.plain()) { auto* x2 = t->createNewChildElement("DRUM"); x2->setAttribute("p", q);
+                x2->setAttribute("vol", d.vol); x2->setAttribute("low", d.low); x2->setAttribute("mid", d.mid); x2->setAttribute("high", d.high); x2->setAttribute("len", d.len); } }
         for (int i = 0; i < numSec; ++i) {
             auto* c = x.createNewChildElement("SECTION"); c->setAttribute("bars", secs[i].bars); c->setAttribute("plus", secs[i].midiPlus); c->setAttribute("dest", secs[i].dest); c->setAttribute("onbar", secs[i].onBar);
             for (auto& n : secs[i].notes) { auto* k = c->createNewChildElement("N"); k->setAttribute("t", n.track); k->setAttribute("k", n.key); k->setAttribute("s", n.start); k->setAttribute("l", n.len); k->setAttribute("v", n.vel); }
@@ -2124,6 +2292,15 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
             lastTrack = jmin(lastTrack, wanted - 1);
             while (tracks < jmin((int) maxTracks, x->getIntAttribute("tracks", 8))) { addStrip(tracks); ++tracks; }
             int t = 0, i = 0;
+            sheet.setVisible(false); for (auto& row : kit) for (auto& d : row) d = {};
+            int k2 = 0;
+            for (auto* tr : x->getChildWithTagNameIterator("TRACK")) {
+                if (k2 >= maxTracks) break;
+                for (auto* d : tr->getChildWithTagNameIterator("DRUM")) if (const int q = d->getIntAttribute("p", -1); q >= 0 && q <= drumPieces)
+                    kit[k2][q] = { (float) d->getDoubleAttribute("vol"), (float) d->getDoubleAttribute("low"), (float) d->getDoubleAttribute("mid"), (float) d->getDoubleAttribute("high"), (float) d->getDoubleAttribute("len") };
+                ++k2;
+            }
+            for (int q = 0; q < maxTracks; ++q) applyKit(q);
             for (auto* el : x->getChildIterator()) {
                 if (el->hasTagName("TRACK") && t < tracks) {
                     auto* s = strips[t]; s->name.setText(el->getStringAttribute("name"), dontSendNotification); s->inst.setSelectedId(el->getIntAttribute("inst"), dontSendNotification);
