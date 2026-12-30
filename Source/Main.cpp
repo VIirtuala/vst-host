@@ -21,6 +21,8 @@ struct Slot {
     std::unique_ptr<AudioPluginInstance> vst;
     tsf* sf = nullptr;
     ~Slot() { if (sf) tsf_close(sf); }
+    bool swam = false;
+    std::atomic<bool> needExpr { false };          // kirim expression di blok audio berikutnya
     bool loaded() const { return sf != nullptr || vst != nullptr; }
 };
 
@@ -127,6 +129,8 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
     juce::Reverb reverbFx;
     AudioBuffer<float> echo;
     int echoPos = 0;
+    static constexpr int exprAwal = 100;           // nilai expression SWAM saat dibuka (0..127)
+    std::atomic<int> expr { exprAwal };            // mengikuti pedal/slider CC11 bila digerakkan
     std::unique_ptr<Popup> editWin, pluginWin;
 
     MainComp() {
@@ -217,6 +221,7 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
     void send(MidiMessage m) { m.setTimeStamp(Time::getMillisecondCounterHiRes() * 0.001); apply(m); collector.addMessageToQueue(m); }
     void apply(const MidiMessage& m) {
         if (m.isPitchWheel()) bendValue = (m.getPitchWheelValue() - 8192) / 8192.0f;
+        if (m.isControllerOfType(11)) expr = m.getControllerValue();
         if (m.isControllerOfType(1)) modValue = m.getControllerValue() / 127.0f;
     }
 
@@ -279,6 +284,7 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
             const ScopedLock l(lock);
             if (i != current) { silence(*slots[current]); reverbFx.reset(); echo.clear(); }
             current = i;
+            slots[i]->needExpr = true;
         }
         refresh(old); refresh(i); repaint();
         auto& s = *slots[i];
@@ -386,6 +392,8 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
             auto& s = *slots[i];
             if (s.sf) tsf_close(s.sf);
             s.sf = sf; s.vst = std::move(vst); s.path = file.getFullPathName();
+            s.swam = file.getFileName().containsIgnoreCase("SWAM");
+            s.needExpr = true;
             if (fresh) { s.name.clear(); s.state.clear(); s.reverb = 0.0f; s.delay = 0.0f; }
         }
         if (fresh) saveSlot(i);
@@ -416,7 +424,7 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
         echo.setSize(2, (int) (r * 0.35)); echo.clear(); echoPos = 0;     // delay 350 ms
         for (auto* s : slots) {
             if (s->sf) tsf_set_output(s->sf, TSF_STEREO_INTERLEAVED, (int) r, 0);
-            if (s->vst) s->vst->prepareToPlay(r, n);
+            if (s->vst) { s->vst->prepareToPlay(r, n); s->needExpr = true; }
         }
     }
     void releaseResources() override {}
@@ -448,6 +456,8 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
         } else if (s.vst) {
             AudioBuffer<float> b(jmax(2, s.vst->getTotalNumInputChannels(), s.vst->getTotalNumOutputChannels()), n);
             b.clear();
+            if (s.needExpr.exchange(false) && s.swam)
+                midi.addEvent(MidiMessage::controllerEvent(1, 11, expr.load()), 0);
             s.vst->processBlock(b, midi);
             for (int c = 0; c < out.getNumChannels(); ++c) out.copyFrom(c, info_.startSample, b, c & 1, 0, n);
         }
