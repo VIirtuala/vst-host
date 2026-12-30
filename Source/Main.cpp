@@ -191,18 +191,48 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
         piano.setScrollButtonsVisible(false);
 
         setSize(1400, 640);
-        auto xml = p->getXmlValue("audio");
-        setAudioChannels(0, 2, xml.get());
-        for (auto& d : MidiInput::getAvailableDevices()) deviceManager.setMidiInputDeviceEnabled(d.identifier, true);
-        deviceManager.addMidiInputDeviceCallback({}, this);
         current = jlimit(0, NB * NS - 1, p->getIntValue("current", 0));
         for (int i = 0; i < NB * NS; ++i) refresh(i);
-        select(current);
+        info.setText("Memuat...", dontSendNotification);
+        Timer::callAfterDelay(200, [self = Component::SafePointer<MainComp>(this)] { if (self) self->mulai(); });
        #if JUCE_WINDOWS
         const auto link = File::getSpecialLocation(File::userDesktopDirectory).getChildFile("V Instrument.lnk");
-        if (!link.existsAsFile())
+        link.deleteFile();             // selalu arahkan ke versi yang sedang dibuka
             File::getSpecialLocation(File::currentExecutableFile).createShortcut("V Instrument", link);
        #endif
+    }
+
+    void mulai() {
+        auto xml = props.getUserSettings()->getXmlValue("audio");
+        setAudioChannels(0, 2, xml.get());
+        pakaiAsio();
+        for (auto& d : MidiInput::getAvailableDevices()) deviceManager.setMidiInputDeviceEnabled(d.identifier, true);
+        deviceManager.addMidiInputDeviceCallback({}, this);
+        if (info.getText() == "Memuat...") info.setText("", dontSendNotification);
+        select(current);
+    }
+
+    // utamakan ASIO4ALL, kalau tidak ada pakai driver ASIO Focusrite
+    void pakaiAsio() {
+        for (auto* type : deviceManager.getAvailableDeviceTypes()) {
+            if (type->getTypeName() != "ASIO") continue;
+            type->scanForDevices();
+            const auto names = type->getDeviceNames();
+            String pilih;
+            for (const char* cari : { "ASIO4ALL", "Focusrite" })
+                for (auto& n : names)
+                    if (pilih.isEmpty() && n.containsIgnoreCase(cari)) pilih = n;
+            if (pilih.isEmpty()) return;
+            deviceManager.setCurrentAudioDeviceType("ASIO", true);
+            auto setup = deviceManager.getAudioDeviceSetup();
+            setup.inputDeviceName = setup.outputDeviceName = pilih;
+            setup.useDefaultOutputChannels = true;
+            if (deviceManager.setAudioDeviceSetup(setup, true).isNotEmpty()) {
+                deviceManager.setCurrentAudioDeviceType("Windows Audio", true);
+                info.setText("ASIO gagal dibuka", dontSendNotification);
+            }
+            return;
+        }
     }
 
     ~MainComp() override {
@@ -512,7 +542,7 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
         bend.setBounds(30, 208, 44, 206); mod.setBounds(108, 208, 44, 206); fader.setBounds(185, 208, 44, 206);
         const int centre = 254 + (NB * 162 - 6) / 2;           // tengah panel bank
         prev.setBounds(centre - 70, 68, 44, 34); next.setBounds(centre + 26, 68, 44, 34);
-        audioBtn.setBounds(254, 24, 120, 28);
+        audioBtn.setBounds(69, 28, 120, 28);          // tengah, di atas MIDI LEARN
         for (int i = 0; i < pads.size(); ++i) pads[i]->setBounds(264 + (i / NS) * 162, 146 + (i % NS) * 68, 136, 60);
         piano.setBounds(14, 448, getWidth() - 28, 180);
         piano.setKeyWidth((float) piano.getWidth() / 39.0f);   // 39 tuts putih
@@ -529,7 +559,7 @@ struct App : JUCEApplication {
             setVisible(true);
             if (auto* peer = getPeer()) peer->setIcon(makeIcon(256));
         }
-        void closeButtonPressed() override { JUCEApplication::getInstance()->systemRequestedQuit(); }
+        void closeButtonPressed() override { setVisible(false); JUCEApplication::getInstance()->systemRequestedQuit(); }
     };
     std::unique_ptr<Window> window;
     const String getApplicationName() override { return "V Instrument"; }
