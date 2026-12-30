@@ -1,3 +1,4 @@
+#include <set>
 #include <juce_audio_utils/juce_audio_utils.h>
 #define TSF_IMPLEMENTATION
 #include <tsf.h>
@@ -2375,7 +2376,7 @@ struct Canvas : Component, private Timer {
         stopB = btn("STOP", { 338, 462, 54, 56 }, [this] { e.stop(); });
         auto step = [this](int x, std::function<void(int)> f) {
             btn("-", { x, 462, 32, 56 }, [f] { f(-1); }); btn("+", { x + 36, 462, 32, 56 }, [f] { f(1); }); };
-        step(466, [this](int v) { e.trans = jlimit(-12, 12, e.trans + v); });
+        step(466, [this](int v) { e.trans = jlimit(-12, 12, e.trans + v); saveSession(); });   // transpose berlaku di semua bank
         step(590, [this](int v) { e.oct = jlimit(-2, 2, e.oct + v); });
         step(760, [this](int v) { e.tempo = jlimit(40, 240, e.tempo + v); });
         resetT = btn("RESET TEMPO", { 836, 462, 110, 56 }, [this] { e.tempo = 110; });
@@ -2663,6 +2664,7 @@ private:
     StringArray styleTracks;   // nama track sesuai Style Creator
     VST3PluginFormat vst3;
     std::map<String, std::unique_ptr<AudioPluginInstance>> pool;
+    std::set<AudioPluginInstance*> touched;   // editornya pernah dibuka, suaranya mungkin sudah diubah
     struct PartVst { int p; String path, state; };
     std::vector<PartVst> warmList; size_t warmPos = 0; StyleCreator::Ticker warmer;
     int lastBank = -1; bool restoring = false;
@@ -3092,12 +3094,6 @@ private:
     void use(int p, AudioPluginInstance* v, const String& path) {
         editor[p].reset(); e.learning[p] = false; vstPath[p] = v ? path : String(); e.setVst(p, v); refresh(p); saveSession();
     }
-    void preload() {
-        for (int i = 0; i < 16; ++i) {
-            StringArray v; v.addLines(bankFile(i).loadFileAsString());
-            if (v.size() >= 28) for (int p = 0; p < 3; ++p) if (v[10 + p * 6].isNotEmpty()) fetch(p, v[10 + p * 6], v[11 + p * 6]);
-        }
-    }
     bool loadVst(int p, const String& path) {
         StringArray saved; saved.addLines(vstFile(path).loadFileAsString());
         const bool has = saved.size() >= 5;
@@ -3116,12 +3112,14 @@ private:
         if (restoring) return;
         StringArray v { String(lastBank), String(bankSet) };
         for (int p = 0; p < 3; ++p) { v.add(vstPath[p]); v.add(e.on[p] ? "1" : "0"); }
+        v.add(String(e.trans.load()));
         keep("PCASession.txt").replaceWithText(v.joinIntoString("\n"));
     }
     void restoreSession() {
         StringArray v; v.addLines(keep("PCASession.txt").loadFileAsString());
         if (v.size() < 8) return;
         restoring = true;
+        if (v.size() >= 9) e.trans = v[8].getIntValue();
         const int b = v[0].getIntValue();
         if (isPositiveAndBelow(b, 16) && v[1].getIntValue() == bankSet) { select(b); bank(b); }
         else for (int p = 0; p < 3; ++p) if (v[2 + p * 2].isNotEmpty() && File(v[2 + p * 2]).exists()) {
@@ -3137,16 +3135,16 @@ private:
             if (v.size() >= 28) for (int p = 0; p < 3; ++p) if (v[10 + p * 6].isNotEmpty()) warmList.push_back({ p, v[10 + p * 6], v[11 + p * 6] });
         }
         warmer.f = [this] {
+            if (e.playing) return;   // jangan memuat VST saat sedang main
             while (warmPos < warmList.size() && pool.count(keyOf(warmList[warmPos].p, warmList[warmPos].path, warmList[warmPos].state))) ++warmPos;
             if (warmPos < warmList.size()) {
                 const auto& w = warmList[warmPos++];
                 message = "Sudah bisa dimainkan. Memuat bank lain: " + File(w.path).getFileNameWithoutExtension();
                 fetch(w.p, w.path, w.state); return;
             }
-            warmer.stopTimer(); message = "Siap";
-            maker->preloadStyles(home().getChildFile("Style"));
+            warmer.stopTimer(); message = "Siap";   // VST style dimuat saat style dipakai
         };
-        warmer.startTimer(400);
+        warmer.startTimer(1500);   // beri jeda supaya layar tetap responsif
     }
     void saveVstFile(int p) {
         StringArray v { String(e.exprCC[p].load()), String(e.wire[p][0].load()), String(e.wire[p][1].load()), String(e.exprVal[p].load()), stateOf(*e.vst[p]), String(e.vfxAmt[p][0].load()), String(e.vfxAmt[p][1].load()), String(e.vfxAmt[p][2].load()) };
@@ -3164,6 +3162,7 @@ private:
     }
     void removeVst(int p) { bankPic.clear(); lastBank = -1; use(p, nullptr, {}); }
     void editVst(int p) {
+        touched.insert(e.vst[p]);
         if (!editor[p]) {
             editor[p] = std::make_unique<PluginWindow>(*e.vst[p], e.wire[p], e.vfxAmt[p]);
             editor[p]->save.onClick = [this, p] {
@@ -3191,7 +3190,7 @@ private:
         file("PCABankSet.txt").replaceWithText(String(bankSet));
         saving = false; showTitle();
         for (int i = 0; i < 16; ++i) bankLabel(i);
-        select(0); preload();
+        select(0); warmBanks();
         message = bankTitle->getText();
     }
     void saveBank() {
@@ -3243,7 +3242,7 @@ private:
             const String state = e.vst[p] ? stateOf(*e.vst[p]) : String("-");
             if (e.vst[p]) for (auto it = pool.begin(); it != pool.end(); ++it) if (it->second.get() == e.vst[p]) {
                 const String key = keyOf(p, vstPath[p], state);
-                if (!pool.count(key)) { auto keep = std::move(it->second); pool.erase(it); pool[key] = std::move(keep); }
+                if (!pool.count(key)) { auto keep = std::move(it->second); pool.erase(it); pool[key] = std::move(keep); touched.erase(e.vst[p]); }
                 break;
             }
             v.add(vstPath[p]); v.add(state);
@@ -3253,7 +3252,7 @@ private:
         for (int p = 0; p < 3; ++p) v.add(String(e.vfxAmt[p][2].load()));
         bankFile(i).replaceWithText(v.joinIntoString("\n"));
         bankPic = bankKey(i); lastBank = i; shownName.clear();
-        preload();
+        warmBanks();
         if (nameFile(i).loadFileAsString().isEmpty()) nameFile(i).replaceWithText(partName[1]);
         bankLabel(i); select(i);
         saving = false; message = "Tersimpan di bank " + String(i + 1);
@@ -3271,13 +3270,17 @@ private:
             e.exprVal[p] = 100; e.moved[p] = false;   // selalu mulai dari 100
             locked[p] = e.exprCC[p] >= 0;
             auto* next = v[at].isEmpty() ? nullptr : fetch(p, v[at], v[at + 1]);
+            if (next != nullptr && touched.erase(next) > 0) {   // kembalikan suara yang tersimpan di bank ini
+                MemoryBlock m; if (m.fromBase64Encoding(v[at + 1])) next->setStateInformation(m.getData(), (int) m.getSize());
+            }
             if (next != e.vst[p]) use(p, next, v[at]);
+            else if (next != nullptr && editor[p] && editor[p]->isVisible()) touched.insert(next);
             e.sendExpr(p);
             setInstrument(p, v[p].getIntValue()); e.power(p, v[7 + p] == "1");
         }
         for (int p = 0; p < 3; ++p) for (int k = 0; k < 2; ++k) { const float a = v[28 + p * 2 + k].getFloatValue(); if (a != e.vfxAmt[p][k]) e.clearFx(p); e.vfxAmt[p][k] = a; }
         if (v.size() >= 37) for (int p = 0; p < 3; ++p) e.vfxAmt[p][2] = v[34 + p].getFloatValue();
-        e.split = v[4].getIntValue(); e.trans = v[5].getIntValue(); e.oct = v[6].getIntValue();
+        e.split = v[4].getIntValue(); e.oct = v[6].getIntValue();
         saveSession();
     }
     void choose(const File& start, const String& pattern, bool save, std::function<void(File)> done) {
