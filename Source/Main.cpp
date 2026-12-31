@@ -242,7 +242,12 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
         deviceManager.addMidiInputDeviceCallback({}, this);
         current = jlimit(0, NP - 1, p->getIntValue("current", 0));
         for (int i = 0; i < NP; ++i) refresh(i);
-        select(current, false);
+        info.setText("Memuat instrumen...", dontSendNotification);
+        Timer::callAfterDelay(300, [self = Component::SafePointer<MainComp>(this)] {
+            if (!self) return;
+            self->select(self->current, false);
+            if (self->info.getText() == "Memuat instrumen...") self->info.setText("", dontSendNotification);
+        });
        #if JUCE_WINDOWS
         const auto link = File::getSpecialLocation(File::userDesktopDirectory).getChildFile("V Instrument.lnk");
         if (!link.existsAsFile())
@@ -293,7 +298,7 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
 
     void editMenu(int i) {
         PopupMenu m;
-        m.addItem(1, "Open GUI", slots[i]->vst != nullptr);
+        m.addItem(1, "Open GUI", slots[i]->vst != nullptr || slots[i]->path.endsWithIgnoreCase(".vst3"));
         m.addItem(2, "Ganti dari daftar VST");
         m.addItem(3, "Ganti dari file...");
         m.addItem(4, "Kosongkan pad", slots[i]->path.isNotEmpty());
@@ -318,6 +323,7 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
     }
 
     void openGui(int i) {
+        if (!slots[i]->vst) select(i, false);     // muat dulu
         auto& s = *slots[i];
         if (!s.vst) return;
         open(s.editor, s.vst->getName(), [&s]() -> Component* {
@@ -413,9 +419,39 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
         { const ScopedLock l(lock); if (i != current) silence(*slots[current]); current = i; }
         refresh(old); refresh(i); repaint();
         auto& s = *slots[i];
-        if (s.loaded()) return;
+        if (s.loaded()) { expression(i); return; }
         if (s.path.isNotEmpty()) load(i, File(s.path));
         else if (mayBrowse) listMenu(i);
+    }
+
+    void expression(int i) {
+        auto& s = *slots[i];
+        if (i != current || !s.vst) return;
+        if (s.vst->getName().containsIgnoreCase("SWAM") || s.path.containsIgnoreCase("SWAM"))
+            send(MidiMessage::controllerEvent(1, 11, 100));
+    }
+
+    void swapPads(int a, int b) {
+        colourWin.reset();
+        auto* p = props.getUserSettings();
+        const String sa = p->getValue("state" + String(a)), sb = p->getValue("state" + String(b));
+        p->setValue("state" + String(a), sb); p->setValue("state" + String(b), sa);
+        {
+            const ScopedLock l(lock);
+            slots.swap(a, b);
+            if (current == a) current = b; else if (current == b) current = a;
+        }
+        std::swap(padColour[a], padColour[b]);
+        refresh(a); refresh(b); save();
+    }
+
+    void mouseUp(const MouseEvent& e) override {
+        if (e.mods.isPopupMenu() || e.getDistanceFromDragStart() < 12) return;
+        const auto point = e.getEventRelativeTo(this).getPosition();
+        for (int a = 0; a < pads.size(); ++a)
+            if (e.eventComponent == pads[a])
+                for (int b = 0; b < pads.size(); ++b)
+                    if (a != b && pads[b]->getBounds().contains(point)) { swapPads(a, b); return; }
     }
 
     void browse(int i) {
@@ -452,6 +488,7 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
             s.sf = sf; s.vst = std::move(vst); s.path = file.getFullPathName();
         }
         refresh(i);
+        expression(i);
     }
 
     void mouseDown(const MouseEvent& e) override {
@@ -576,17 +613,16 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
         panel(g, { 14, 56, 230, 132 }, "MIDI LEARN");
         g.setColour(Colour(0xff1b1c1f)); g.fillRoundedRectangle(14, 194, 230, 236, 10);
         g.setColour(Colours::white); g.setFont(Font(11.0f, Font::bold));
-        g.drawText("FADER", 100, 230, 80, 20, Justification::left);
-        g.drawText("PITCH", 40, 408, 70, 18, Justification::centred);
-        g.drawText("MODULATION", 135, 408, 90, 18, Justification::centred);
+        g.drawText("PITCH", 20, 406, 70, 18, Justification::centred);
+        g.drawText("MOD", 94, 406, 70, 18, Justification::centred);
+        g.drawText("FADER", 168, 406, 70, 18, Justification::centred);
     }
 
     void resized() override {
         audioBtn.setBounds(69, 16, 120, 30);              // tengah, di atas MIDI learn
         learn.setBounds(24, 86, 100, 28); clear.setBounds(134, 86, 100, 28);
         learn16.setBounds(24, 119, 210, 28); info.setBounds(20, 151, 218, 28);
-        fader.setBounds(50, 212, 50, 62);
-        bend.setBounds(50, 298, 50, 96); mod.setBounds(155, 298, 50, 96);
+        bend.setBounds(30, 214, 50, 184); mod.setBounds(104, 214, 50, 184); fader.setBounds(178, 214, 50, 184);
         for (int i = 0; i < pads.size(); ++i) pads[i]->setBounds(260 + (i % 4) * 282, 64 + (i / 4) * 92, 272, 84);
         piano.setBounds(14, 448, getWidth() - 28, 180);
         piano.setKeyWidth((float) piano.getWidth() / 39.0f);   // 39 tuts putih
