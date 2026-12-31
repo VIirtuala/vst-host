@@ -18,6 +18,7 @@ struct Slot {
     String path;
     std::unique_ptr<AudioPluginInstance> vst;
     tsf* sf = nullptr;
+    Colour colour;                      // transparan = tanpa warna
     ~Slot() { if (sf) tsf_close(sf); }
     bool loaded() const { return sf != nullptr || vst != nullptr; }
 };
@@ -56,6 +57,52 @@ struct WheelLook : LookAndFeel_V4 {
     }
 };
 
+struct PadButton : TextButton {
+    Colour glow;
+    bool selected = false;
+    void paintButton(Graphics& g, bool over, bool down) override {
+        if (glow.isTransparent()) { TextButton::paintButton(g, over, down); return; }
+        const auto r = getLocalBounds().toFloat().reduced(2);
+        g.setColour(down ? glow.darker(0.3f) : over ? glow.brighter(0.1f) : glow);
+        g.fillRoundedRectangle(r, 7);
+        const auto c = r.getCentre().translated(0, -8);
+        g.setGradientFill(ColourGradient(Colours::white.withAlpha(0.75f), c.x, c.y,
+                                         Colours::white.withAlpha(0.0f), c.x + 34, c.y, true));
+        g.fillEllipse(Rectangle<float>(68, 68).withCentre(c));
+        g.setColour(Colours::white); g.fillEllipse(Rectangle<float>(12, 12).withCentre(c));
+        if (selected) g.drawRoundedRectangle(r.reduced(1), 7, 3);
+        const auto label = r.reduced(6, 4).removeFromBottom(18);
+        g.setColour(Colours::black.withAlpha(0.45f)); g.fillRoundedRectangle(label, 4);
+        g.setColour(Colours::white); g.setFont(Font(13.0f, Font::bold));
+        g.drawFittedText(getButtonText(), label.toNearestInt(), Justification::centred, 1);
+    }
+};
+
+struct PadEditor : Component {
+    OwnedArray<TextButton> items;
+    PadEditor(std::function<void(Colour)> pick, std::function<void()> change) {
+        for (uint32 argb : { 0xffe53935u, 0xfffb8c00u, 0xfffdd835u, 0xff43a047u,
+                             0xff00acc1u, 0xff1e88e5u, 0xff8e24aau, 0xffd81b60u }) {
+            const Colour c(argb);
+            add({}, [pick, c] { pick(c); })->setColour(TextButton::buttonColourId, c);
+        }
+        add("TANPA WARNA", [pick] { pick(Colour()); });
+        add("GANTI INSTRUMEN", change);
+        setSize(216, 174);
+        for (int i = 0; i < 8; ++i) items[i]->setBounds(8 + (i % 4) * 51, 8 + (i / 4) * 45, 47, 40);
+        items[8]->setBounds(8, 102, 200, 28); items[9]->setBounds(8, 138, 200, 28);
+    }
+    TextButton* add(const String& text, std::function<void()> action) {
+        auto* b = items.add(new TextButton(text));
+        b->onClick = [this, action] {
+            action();
+            if (auto* box = findParentComponentOfClass<CallOutBox>()) box->dismiss();
+        };
+        addAndMakeVisible(b);
+        return b;
+    }
+};
+
 struct MainComp : AudioAppComponent, MidiInputCallback {
     OwnedArray<Slot> slots;
     int current = 0, learnTarget = -1;
@@ -68,7 +115,7 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
     WheelLook look;
     Slider bend, mod, fader;
     TextButton learn { "LEARN" }, clear { "CLEAR" }, audioBtn { "AUDIO / MIDI" };
-    OwnedArray<TextButton> pads;
+    OwnedArray<PadButton> pads;
     Label info;
     VST3PluginFormat vst3;
     std::unique_ptr<FileChooser> chooser;
@@ -86,7 +133,8 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
 
         for (int i = 0; i < NP; ++i) {
             auto* s = slots.add(new Slot()); s->path = p->getValue("slot" + String(i));
-            auto* b = pads.add(new TextButton()); addAndMakeVisible(b);
+            auto* b = pads.add(new PadButton()); addAndMakeVisible(b);
+            s->colour = Colour::fromString(p->getValue("colour" + String(i)));
             b->setTriggeredOnMouseDown(false);
             b->addMouseListener(this, false);
             b->onClick = [this, i] { if (rightClick) return; if (learning) arm(tPad + i); else select(i, true); };
@@ -147,7 +195,10 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
         auto* p = props.getUserSettings();
         if (auto x = deviceManager.createStateXml()) p->setValue("audio", x.get());
         for (int i = 0; i < NT; ++i) p->setValue("padmap" + String(i), map[i]);
-        for (int i = 0; i < slots.size(); ++i) p->setValue("slot" + String(i), slots[i]->path);
+        for (int i = 0; i < slots.size(); ++i) {
+            p->setValue("slot" + String(i), slots[i]->path);
+            p->setValue("colour" + String(i), slots[i]->colour.toString());
+        }
         p->setValue("current", current); p->setValue("expression", fader.getValue());
         p->saveIfNeeded();
         shutdownAudio();
@@ -279,7 +330,14 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
     void mouseDown(const MouseEvent& e) override {
         rightClick = e.mods.isPopupMenu();
         if (rightClick)
-            for (int i = 0; i < pads.size(); ++i) if (e.eventComponent == pads[i]) browse(i);
+            for (int i = 0; i < pads.size(); ++i) if (e.eventComponent == pads[i]) editPad(i);
+    }
+
+    void editPad(int i) {
+        auto panel = std::make_unique<PadEditor>(
+            [this, i](Colour c) { slots[i]->colour = c; refresh(i); },
+            [this, i] { browse(i); });
+        CallOutBox::launchAsynchronously(std::move(panel), pads[i]->getBounds(), this);
     }
 
     void refreshAll() { for (int i = 0; i < pads.size(); ++i) refresh(i); }
@@ -299,8 +357,11 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
             else if (code >= 0) colour = Colour(0xff1f7a5c);
         }
         b->setButtonText(text);
+        b->glow = learning ? Colour() : slots[i]->colour;
+        b->selected = i == current;
         b->setColour(TextButton::buttonColourId, colour);
         b->setColour(TextButton::textColourOffId, Colours::white);
+        b->repaint();
     }
 
     // Seret satu pad ke pad lain untuk bertukar posisi (mapping MIDI tetap di posisi pad)
@@ -390,7 +451,7 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
     void resized() override {
         learn.setBounds(24, 96, 100, 30); clear.setBounds(134, 96, 100, 30); info.setBounds(20, 130, 218, 28);
         bend.setBounds(27, 188, 52, 208); mod.setBounds(97, 188, 52, 208); fader.setBounds(183, 188, 44, 208);
-        audioBtn.setBounds(254, 24, 120, 28);
+        audioBtn.setBounds(69, 28, 120, 28);      // tengah, di atas MIDI LEARN
         for (int i = 0; i < pads.size(); ++i) pads[i]->setBounds(254 + (i % 4) * 286, 66 + (i / 4) * 93, 274, 83);
         piano.setBounds(14, 448, getWidth() - 28, 180);
         piano.setKeyWidth((float) piano.getWidth() / 39.0f);   // 39 tuts putih
