@@ -475,7 +475,7 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
         if (!sf && !vst) { info.setText("Gagal memuat file", dontSendNotification); return; }
         const bool same = file.getFullPathName() == slots[i]->path;
         auto* p = props.getUserSettings();
-        if (vst && same) {
+        if (vst && same && !vst->getName().containsIgnoreCase("SWAM")) {
             MemoryBlock state;
             if (state.fromBase64Encoding(p->getValue("state" + String(i))))
                 vst->setStateInformation(state.getData(), (int) state.getSize());
@@ -489,6 +489,7 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
         }
         refresh(i);
         expression(i);
+        Timer::callAfterDelay(1000, [self = Component::SafePointer<MainComp>(this), i] { if (self) self->expression(i); });
     }
 
     void mouseDown(const MouseEvent& e) override {
@@ -580,7 +581,7 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
         };
         auto runReverb = [&] {
             Reverb::Parameters q;
-            q.roomSize = fx[3]; q.wetLevel = fx[4] * 0.33f; q.dryLevel = 1.0f - fx[4] * 0.5f;
+            q.roomSize = fx[3]; q.wetLevel = fx[4] * 0.33f; q.dryLevel = 0.5f * (1.0f - fx[4] * 0.5f);
             reverb.setParameters(q);
             reverb.processStereo(rBus.getWritePointer(0), rBus.getWritePointer(1), n);
         };
