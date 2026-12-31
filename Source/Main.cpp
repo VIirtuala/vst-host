@@ -4,7 +4,8 @@
 #include <tsf.h>
 using namespace juce;
 
-constexpr int NP = 16, tFader = 0, tPad = 1, NT = tPad + NP;
+static const char* bankNames[] = { "PIANO", "GUITAR", "SWAM", "ORGAN", "BRASS", "SYNTH", "ETNIK" };
+constexpr int NB = 7, NS = 4, tPrev = 0, tNext = 1, tFader = 2, tSlot = 3, NT = tSlot + NB * NS;
 
 static Image makeIcon(int s) {
     Image im(Image::ARGB, s, s, true); Graphics g(im);
@@ -14,92 +15,121 @@ static Image makeIcon(int s) {
     return im;
 }
 
+struct Popup : DocumentWindow {
+    Popup(const String& t, Component* c) : DocumentWindow(t, Colour(0xff2b3138), DocumentWindow::closeButton) {
+        setUsingNativeTitleBar(true); setContentOwned(c, true); centreWithSize(getWidth(), getHeight()); setVisible(true);
+    }
+    void closeButtonPressed() override { setVisible(false); }
+};
+
+static const char* colourNames[] = { "Latar", "Bingkai panel", "Isi panel", "Tombol", "Tombol aktif" };
+static const uint32 colourDefaults[] = { 0xff9c1026, 0xffaab4be, 0xff39424c, 0xff2b3138, 0xffe8333f };
+
+struct ColourPanel : Component, ChangeListener {
+    Colour* theme; std::function<void()> changed;
+    ComboBox which; TextButton reset { "RESET WARNA" };
+    ColourSelector sel { ColourSelector::showColourAtTop | ColourSelector::showSliders | ColourSelector::showColourspace };
+    ColourPanel(Colour* t, std::function<void()> f) : theme(t), changed(f) {
+        for (int i = 0; i < 5; ++i) which.addItem(colourNames[i], i + 1);
+        which.onChange = [this] { sel.setCurrentColour(theme[which.getSelectedItemIndex()], dontSendNotification); };
+        which.setSelectedItemIndex(0, sendNotificationSync);
+        reset.onClick = [this] {
+            for (int i = 0; i < 5; ++i) theme[i] = Colour(colourDefaults[i]);
+            sel.setCurrentColour(theme[which.getSelectedItemIndex()], dontSendNotification); changed();
+        };
+        sel.addChangeListener(this);
+        addAndMakeVisible(which); addAndMakeVisible(sel); addAndMakeVisible(reset);
+        setSize(340, 420);
+    }
+    void changeListenerCallback(ChangeBroadcaster*) override { theme[which.getSelectedItemIndex()] = sel.getCurrentColour(); changed(); }
+    void resized() override { which.setBounds(10, 10, 320, 28); sel.setBounds(10, 46, 320, 326); reset.setBounds(10, 380, 320, 30); }
+};
+
+static const char* fxNames[] = { "Delay waktu (dtk)", "Delay feedback", "Delay mix", "Reverb ruang", "Reverb mix" };
+static const float fxDefaults[] = { 0.35f, 0.35f, 0.0f, 0.5f, 0.0f };
+
+struct FxPanel : Component {
+    Slider k[5]; Label l[5];
+    FxPanel(std::atomic<float>* v) {
+        for (int i = 0; i < 5; ++i) {
+            k[i].setRange(i == 0 ? 0.05 : 0.0, i == 1 ? 0.9 : 1.0, 0.01);
+            k[i].setValue(v[i].load(), dontSendNotification);
+            k[i].onValueChange = [this, v, i] { v[i] = (float) k[i].getValue(); };
+            l[i].setText(fxNames[i], dontSendNotification);
+            addAndMakeVisible(k[i]); addAndMakeVisible(l[i]);
+        }
+        setSize(460, 220);
+    }
+    void resized() override { for (int i = 0; i < 5; ++i) { l[i].setBounds(10, 10 + i * 40, 130, 30); k[i].setBounds(140, 10 + i * 40, 310, 30); } }
+};
+
+// Modul: 0 instrumen, 1 delay, 2 reverb, 3 output. cable[sumber][tujuan - 1]
+struct WiringPanel : Component {
+    std::atomic<bool> (&cable)[3][3]; int from = -1; Point<int> mouse;
+    WiringPanel(std::atomic<bool> (&c)[3][3]) : cable(c) { setSize(660, 240); }
+    Rectangle<int> box(int i) const { return { 20 + i * 170, i == 1 ? 40 : i == 2 ? 140 : 90, 110, 60 }; }
+    Point<int> outPort(int i) const { return { box(i).getRight(), box(i).getCentreY() }; }
+    Point<int> inPort(int i) const { return { box(i).getX(), box(i).getCentreY() }; }
+    void wire(Graphics& g, Point<int> a, Point<int> b) {
+        Path p; p.startNewSubPath(a.toFloat());
+        p.cubicTo(a.x + 60.0f, (float) a.y, b.x - 60.0f, (float) b.y, (float) b.x, (float) b.y);
+        g.setColour(Colours::orange); g.strokePath(p, PathStrokeType(3.0f));
+    }
+    void paint(Graphics& g) override {
+        g.fillAll(Colour(0xff14181c));
+        const char* n[] = { "INSTRUMEN", "DELAY", "REVERB", "OUTPUT" };
+        for (int i = 0; i < 4; ++i) {
+            g.setColour(Colour(0xff39424c)); g.fillRoundedRectangle(box(i).toFloat(), 6);
+            g.setColour(Colours::white); g.drawText(n[i], box(i), Justification::centred);
+            g.setColour(Colours::lime);
+            if (i < 3) g.fillEllipse(Rectangle<int>(14, 14).withCentre(outPort(i)).toFloat());
+            if (i > 0) g.fillEllipse(Rectangle<int>(14, 14).withCentre(inPort(i)).toFloat());
+        }
+        for (int a = 0; a < 3; ++a) for (int b = 0; b < 3; ++b) if (cable[a][b]) wire(g, outPort(a), inPort(b + 1));
+        if (from >= 0) wire(g, outPort(from), mouse);
+        g.setColour(Colours::grey);
+        g.drawText("Tarik dari titik kanan ke titik kiri. Tarik ulang jalur yang sama untuk mencabut.", 10, 212, 640, 20, Justification::centred);
+    }
+    void mouseDown(const MouseEvent& e) override {
+        from = -1; mouse = e.getPosition();
+        for (int i = 0; i < 3; ++i) if (outPort(i).getDistanceFrom(mouse) < 14) from = i;
+    }
+    void mouseDrag(const MouseEvent& e) override { mouse = e.getPosition(); repaint(); }
+    void mouseUp(const MouseEvent& e) override {
+        for (int d = 1; d < 4; ++d)
+            if (from >= 0 && d != from && inPort(d).getDistanceFrom(e.getPosition()) < 20) {
+                const bool on = !cable[from][d - 1];
+                cable[from][d - 1] = on;
+                if (on && from == 1 && d == 2) cable[2][0] = false;   // cegah loop
+                if (on && from == 2 && d == 1) cable[1][1] = false;
+            }
+        from = -1; repaint();
+    }
+};
+
 struct Slot {
     String path;
     std::unique_ptr<AudioPluginInstance> vst;
+    std::unique_ptr<Popup> editor;     // dihapus sebelum vst
     tsf* sf = nullptr;
-    Colour colour;                      // transparan = tanpa warna
     ~Slot() { if (sf) tsf_close(sf); }
     bool loaded() const { return sf != nullptr || vst != nullptr; }
 };
 
 struct WheelLook : LookAndFeel_V4 {
-    int getSliderThumbRadius(Slider&) override { return 24; }
-    void drawLinearSlider(Graphics& g, int, int y, int, int h, float pos, float, float,
+    void drawLinearSlider(Graphics& g, int x, int y, int w, int h, float pos, float, float,
                           Slider::SliderStyle, Slider& s) override {
-        const auto area = s.getLocalBounds().toFloat().reduced(1);
-        const float cx = area.getCentreX();
-        if (s.getName() == "fader") {
-            g.setColour(Colour(0xff8b9096));
-            for (int i = 0; i <= 10; ++i) {
-                const float t = (float) y + (float) h * (float) i / 10.0f;
-                g.fillRect(cx - 19, t, 11.0f, 1.0f); g.fillRect(cx + 8, t, 11.0f, 1.0f);
-            }
-            g.setColour(Colours::black);
-            g.fillRoundedRectangle(cx - 3, area.getY() + 10, 6, area.getHeight() - 20, 3);
-            Rectangle<float> cap(cx - 17, pos - 14, 34, 28);
-            g.setGradientFill(ColourGradient(Colour(0xff55595f), cx, cap.getY(), Colour(0xff0b0c0d), cx, cap.getBottom(), false));
-            g.fillRoundedRectangle(cap, 4);
-            g.setColour(Colour(0xff6c7178)); g.drawRoundedRectangle(cap, 4, 1);
-            g.setColour(Colour(0xffe8e8e8)); g.fillRect(cx - 14, pos - 1, 28.0f, 2.0f);
-            return;
+        const bool fader = s.getName() == "fader";
+        Rectangle<float> track((float) x, (float) y, (float) w, (float) h);
+        g.setColour(Colour(0xff15171a));
+        g.fillRoundedRectangle(fader ? track.withSizeKeepingCentre(6, track.getHeight()) : track.reduced(6, 0), 5);
+        if (!fader) {
+            g.setColour(Colour(0xff555a60));
+            for (int i = y + 8; i < y + h; i += 9) g.fillRect(x + 9, i, w - 18, 2);
         }
-        g.setColour(Colour(0xff030304)); g.fillRoundedRectangle(area, 20);      // lubang roda
-        g.setColour(Colour(0xff4a4e54)); g.drawRoundedRectangle(area, 20, 1);
-        const auto wheel = area.reduced(6);
-        ColourGradient body(Colour(0xff08090a), wheel.getX(), 0, Colour(0xff0b0c0d), wheel.getRight(), 0, false);
-        body.addColour(0.38, Colour(0xff4b4f55));
-        g.setGradientFill(body); g.fillRoundedRectangle(wheel, 17);
-        Rectangle<float> dimple(cx - 14, pos - 14, 28, 28);                    // cekungan jempol
-        g.setGradientFill(ColourGradient(Colour(0xff050506), cx, dimple.getY(), Colour(0xff666b72), cx, dimple.getBottom(), false));
-        g.fillEllipse(dimple);
-        g.setColour(Colour(0xff7b8087)); g.drawEllipse(dimple, 1);
-    }
-};
-
-struct PadButton : TextButton {
-    Colour glow;
-    bool selected = false;
-    void paintButton(Graphics& g, bool over, bool down) override {
-        if (glow.isTransparent()) { TextButton::paintButton(g, over, down); return; }
-        const auto r = getLocalBounds().toFloat().reduced(2);
-        g.setColour(down ? glow.darker(0.3f) : over ? glow.brighter(0.1f) : glow);
-        g.fillRoundedRectangle(r, 7);
-        const auto c = r.getCentre().translated(0, -8);
-        g.setGradientFill(ColourGradient(Colours::white.withAlpha(0.75f), c.x, c.y,
-                                         Colours::white.withAlpha(0.0f), c.x + 34, c.y, true));
-        g.fillEllipse(Rectangle<float>(68, 68).withCentre(c));
-        g.setColour(Colours::white); g.fillEllipse(Rectangle<float>(12, 12).withCentre(c));
-        if (selected) g.drawRoundedRectangle(r.reduced(1), 7, 3);
-        const auto label = r.reduced(6, 4).removeFromBottom(18);
-        g.setColour(Colours::black.withAlpha(0.45f)); g.fillRoundedRectangle(label, 4);
-        g.setColour(Colours::white); g.setFont(Font(13.0f, Font::bold));
-        g.drawFittedText(getButtonText(), label.toNearestInt(), Justification::centred, 1);
-    }
-};
-
-struct PadEditor : Component {
-    OwnedArray<TextButton> items;
-    PadEditor(std::function<void(Colour)> pick, std::function<void()> change) {
-        for (uint32 argb : { 0xffe53935u, 0xfffb8c00u, 0xfffdd835u, 0xff43a047u,
-                             0xff00acc1u, 0xff1e88e5u, 0xff8e24aau, 0xffd81b60u }) {
-            const Colour c(argb);
-            add({}, [pick, c] { pick(c); })->setColour(TextButton::buttonColourId, c);
-        }
-        add("TANPA WARNA", [pick] { pick(Colour()); });
-        add("GANTI INSTRUMEN", change);
-        setSize(216, 174);
-        for (int i = 0; i < 8; ++i) items[i]->setBounds(8 + (i % 4) * 51, 8 + (i / 4) * 45, 47, 40);
-        items[8]->setBounds(8, 102, 200, 28); items[9]->setBounds(8, 138, 200, 28);
-    }
-    TextButton* add(const String& text, std::function<void()> action) {
-        auto* b = items.add(new TextButton(text));
-        b->onClick = [this, action] {
-            action();
-            if (auto* box = findParentComponentOfClass<CallOutBox>()) box->dismiss();
-        };
-        addAndMakeVisible(b);
-        return b;
+        g.setColour(Colour(0xffeceae4));
+        g.fillRoundedRectangle((float) x + 4, pos - 9, (float) w - 8, 18, 3);
+        g.setColour(Colour(0xffc4122f)); g.fillRect((float) x + 4, pos - 1, (float) w - 8, 2.0f);
     }
 };
 
@@ -114,30 +144,47 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
     MidiKeyboardComponent piano { keys, MidiKeyboardComponent::horizontalKeyboard };
     WheelLook look;
     Slider bend, mod, fader;
+    ArrowButton prev { "prev", 0.5f, Colours::white }, next { "next", 0.0f, Colours::white };
     TextButton learn { "LEARN" }, clear { "CLEAR" }, audioBtn { "AUDIO / MIDI" };
-    OwnedArray<PadButton> pads;
+    OwnedArray<TextButton> pads;
     Label info;
     VST3PluginFormat vst3;
     std::unique_ptr<FileChooser> chooser;
     ApplicationProperties props;
-    std::atomic<float> modValue { 0.0f }, bendValue { 0.0f };
+    std::atomic<float> gain { 0.8f }, modValue { 0.0f }, bendValue { 0.0f };
     double rate = 44100, lfo = 0; int block = 512;
     HeapBlock<float> inter;
+    Colour theme[5];
+    std::atomic<float> fx[5];
+    std::atomic<bool> cable[3][3];
+    TextButton colourBtn { "WARNA" }, fxBtn { "REVERB / DELAY" }, wireBtn { "WIRING" }, saveBtn { "SIMPAN" };
+    AudioBuffer<float> dry, dBus, rBus, delayLine;
+    Reverb reverb; int delayPos = 0;
+    std::unique_ptr<Popup> colourWin, fxWin, wireWin;
 
     MainComp() {
         PropertiesFile::Options o; o.applicationName = "V Instrument"; o.filenameSuffix = "settings";
         o.folderName = "V Instrument"; o.osxLibrarySubFolder = "Application Support";
         props.setStorageParameters(o);
         auto* p = props.getUserSettings();
-        for (int i = 0; i < NT; ++i) map[i] = p->getIntValue("padmap" + String(i), -1);
+        for (int i = 0; i < NT; ++i) map[i] = p->getIntValue("map" + String(i), -1);
+        for (int i = 0; i < 5; ++i) {
+            theme[i] = Colour::fromString(p->getValue("colour" + String(i), Colour(colourDefaults[i]).toString()));
+            fx[i] = (float) p->getDoubleValue("fx" + String(i), fxDefaults[i]);
+        }
+        for (int a = 0; a < 3; ++a) for (int b = 0; b < 3; ++b)
+            cable[a][b] = p->getBoolValue("cable" + String(a) + String(b), a == b);
 
-        for (int i = 0; i < NP; ++i) {
+        for (int i = 0; i < NB * NS; ++i) {
             auto* s = slots.add(new Slot()); s->path = p->getValue("slot" + String(i));
-            auto* b = pads.add(new PadButton()); addAndMakeVisible(b);
-            s->colour = Colour::fromString(p->getValue("colour" + String(i)));
+            auto* b = pads.add(new TextButton()); addAndMakeVisible(b);
             b->setTriggeredOnMouseDown(false);
             b->addMouseListener(this, false);
-            b->onClick = [this, i] { if (rightClick) return; if (learning) arm(tPad + i); else select(i, true); };
+            b->onClick = [this, i] { if (rightClick) return; if (learning) { arm(tSlot + i); return; }
+                const bool again = i == current && slots[i]->loaded();
+                select(i, true);
+                if (again) listMenu(i);
+            };
         }
         auto setup = [this](Slider& s, const String& name, double lo, double hi, double v) {
             s.setName(name); s.setSliderStyle(Slider::LinearVertical);
@@ -146,27 +193,37 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
             s.setLookAndFeel(&look); addAndMakeVisible(s);
         };
         setup(bend, "bend", -1, 1, 0); setup(mod, "mod", 0, 127, 0);
-        setup(fader, "fader", 0, 1, p->getDoubleValue("expression", 1.0));
+        setup(fader, "fader", 0, 1, p->getDoubleValue("gain", 0.8));
+        gain = (float) fader.getValue();
         bend.onValueChange = [this] { send(MidiMessage::pitchWheel(1, jlimit(0, 16383, 8192 + roundToInt(bend.getValue() * 8192)))); };
         bend.onDragEnd = [this] { bend.setValue(0); };
         mod.onValueChange = [this] { send(MidiMessage::controllerEvent(1, 1, roundToInt(mod.getValue()))); };
-        fader.onValueChange = [this] { if (learning) arm(tFader); sendExpression(); };
+        fader.onValueChange = [this] { if (learning) arm(tFader); gain = (float) fader.getValue(); };
 
+        prev.onClick = [this] { if (learning) arm(tPrev); else step(-1); };
+        next.onClick = [this] { if (learning) arm(tNext); else step(1); };
         learn.setClickingTogglesState(true);
         learn.setColour(TextButton::buttonOnColourId, Colours::orange);
         learn.onClick = [this] {
             learning = learn.getToggleState(); learnTarget = -1;
             info.setText(learning ? "Klik tujuan..." : "", dontSendNotification);
-            refreshAll();
         };
-        clear.onClick = [this] { { const ScopedLock l(mapLock); for (int& m : map) m = -1; } info.setText("Mapping dihapus", dontSendNotification); refreshAll(); };
+        clear.onClick = [this] { { const ScopedLock l(mapLock); for (int& m : map) m = -1; } info.setText("Mapping dihapus", dontSendNotification); };
         audioBtn.onClick = [this] {
             auto* sel = new AudioDeviceSelectorComponent(deviceManager, 0, 0, 2, 2, true, false, true, false);
             sel->setSize(500, 450);
             DialogWindow::LaunchOptions d; d.content.setOwned(sel); d.dialogTitle = "Audio / MIDI";
             d.launchAsync();
         };
-        for (Component* c : { (Component*) &learn, (Component*) &clear,
+        colourBtn.onClick = [this] {
+            open(colourWin, "Edit Warna", [this] { return new ColourPanel(theme, [this] { for (int i = 0; i < pads.size(); ++i) refresh(i); repaint(); }); });
+        };
+        fxBtn.onClick = [this] { open(fxWin, "Reverb / Delay", [this] { return new FxPanel(fx); }); };
+        wireBtn.onClick = [this] { open(wireWin, "Wiring Modular", [this] { return new WiringPanel(cable); }); };
+        saveBtn.onClick = [this] { save(); info.setText("Tersimpan", dontSendNotification); };
+        for (Component* c : { (Component*) &colourBtn, (Component*) &fxBtn, (Component*) &wireBtn, (Component*) &saveBtn })
+            addAndMakeVisible(c);
+        for (Component* c : { (Component*) &prev, (Component*) &next, (Component*) &learn, (Component*) &clear,
                               (Component*) &audioBtn, (Component*) &info, (Component*) &piano })
             addAndMakeVisible(c);
         info.setJustificationType(Justification::centred);
@@ -177,11 +234,10 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
         setSize(1400, 640);
         auto xml = p->getXmlValue("audio");
         setAudioChannels(0, 2, xml.get());
-        useFocusrite();
         for (auto& d : MidiInput::getAvailableDevices()) deviceManager.setMidiInputDeviceEnabled(d.identifier, true);
         deviceManager.addMidiInputDeviceCallback({}, this);
-        current = jlimit(0, NP - 1, p->getIntValue("current", 0));
-        for (int i = 0; i < NP; ++i) refresh(i);
+        current = jlimit(0, NB * NS - 1, p->getIntValue("current", 0));
+        for (int i = 0; i < NB * NS; ++i) refresh(i);
         select(current, false);
        #if JUCE_WINDOWS
         const auto link = File::getSpecialLocation(File::userDesktopDirectory).getChildFile("V Instrument.lnk");
@@ -192,41 +248,78 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
 
     ~MainComp() override {
         deviceManager.removeMidiInputDeviceCallback({}, this);
-        auto* p = props.getUserSettings();
-        if (auto x = deviceManager.createStateXml()) p->setValue("audio", x.get());
-        for (int i = 0; i < NT; ++i) p->setValue("padmap" + String(i), map[i]);
-        for (int i = 0; i < slots.size(); ++i) {
-            p->setValue("slot" + String(i), slots[i]->path);
-            p->setValue("colour" + String(i), slots[i]->colour.toString());
-        }
-        p->setValue("current", current); p->setValue("expression", fader.getValue());
-        p->saveIfNeeded();
+        save();
         shutdownAudio();
         for (auto* s : { &bend, &mod, &fader }) s->setLookAndFeel(nullptr);
     }
 
-    // Pakai Focusrite (ASIO) setiap aplikasi dibuka, kalau driver-nya ada
-    void useFocusrite() {
-        for (auto* type : deviceManager.getAvailableDeviceTypes()) {
-            if (type->getTypeName() != "ASIO") continue;
-            type->scanForDevices();
-            const auto names = type->getDeviceNames();
-            String chosen;
-            for (auto& n : names) if (n.containsIgnoreCase("Focusrite USB")) chosen = n;
-            if (chosen.isEmpty())
-                for (auto& n : names) if (n.containsIgnoreCase("Focusrite")) chosen = n;
-            if (chosen.isEmpty()) return;
-            deviceManager.setCurrentAudioDeviceType("ASIO", true);
-            auto setup = deviceManager.getAudioDeviceSetup();
-            setup.inputDeviceName = setup.outputDeviceName = chosen;
-            setup.useDefaultOutputChannels = true;
-            const auto error = deviceManager.setAudioDeviceSetup(setup, true);
-            if (error.isNotEmpty()) info.setText("Focusrite gagal dibuka", dontSendNotification);
-            return;
-        }
+    void save() {
+        auto* p = props.getUserSettings();
+        if (auto x = deviceManager.createStateXml()) p->setValue("audio", x.get());
+        for (int i = 0; i < NT; ++i) p->setValue("map" + String(i), map[i]);
+        for (int i = 0; i < slots.size(); ++i) p->setValue("slot" + String(i), slots[i]->path);
+        p->setValue("current", current); p->setValue("gain", fader.getValue());
+
+        for (int i = 0; i < 5; ++i) { p->setValue("colour" + String(i), theme[i].toString()); p->setValue("fx" + String(i), (double) fx[i].load()); }
+        for (int a = 0; a < 3; ++a) for (int b = 0; b < 3; ++b) p->setValue("cable" + String(a) + String(b), (bool) cable[a][b]);
+        for (int i = 0; i < slots.size(); ++i)
+            if (slots[i]->vst) {
+                MemoryBlock state; slots[i]->vst->getStateInformation(state);
+                p->setValue("state" + String(i), state.toBase64Encoding());
+            }
+        p->saveIfNeeded();
     }
 
-    void sendExpression() { send(MidiMessage::controllerEvent(1, 11, roundToInt(fader.getValue() * 127.0))); }
+    template <typename Make> void open(std::unique_ptr<Popup>& w, const String& title, Make make) {
+        if (!w) w = std::make_unique<Popup>(title, make());
+        w->setVisible(true); w->toFront(true);
+    }
+
+    void listMenu(int i) {
+        const auto files = vst3.searchPathsForPlugins(vst3.getDefaultLocationsToSearch(), true, false);
+        PopupMenu m; m.addSectionHeader("Daftar VST3");
+        for (int n = 0; n < files.size(); ++n) m.addItem(n + 1, File(files[n]).getFileNameWithoutExtension());
+        m.addSeparator(); m.addItem(10000, "Pilih file SF2 / VST3...");
+        m.showMenuAsync(PopupMenu::Options().withTargetComponent(pads[i]), [this, i, files](int r) {
+            if (r == 10000) browse(i);
+            else if (r > 0) load(i, File(files[r - 1]));
+        });
+    }
+
+    void editMenu(int i) {
+        PopupMenu m;
+        m.addItem(1, "Open GUI", slots[i]->vst != nullptr);
+        m.addItem(2, "Ganti dari daftar VST");
+        m.addItem(3, "Ganti dari file...");
+        m.addItem(4, "Kosongkan slot", slots[i]->path.isNotEmpty());
+        m.showMenuAsync(PopupMenu::Options().withTargetComponent(pads[i]), [this, i](int r) {
+            if (r == 1) openGui(i);
+            if (r == 2) listMenu(i);
+            if (r == 3) browse(i);
+            if (r == 4) unload(i);
+        });
+    }
+
+    void openGui(int i) {
+        auto& s = *slots[i];
+        if (!s.vst) return;
+        open(s.editor, s.vst->getName(), [&s]() -> Component* {
+            if (s.vst->hasEditor()) if (auto* e = s.vst->createEditorIfNeeded()) return e;
+            return new GenericAudioProcessorEditor(*s.vst);
+        });
+    }
+
+    void unload(int i) {
+        auto& s = *slots[i];
+        s.editor.reset();
+        {
+            const ScopedLock l(lock);
+            if (s.sf) tsf_close(s.sf);
+            s.sf = nullptr; s.vst.reset(); s.path.clear();
+        }
+        props.getUserSettings()->removeValue("state" + String(i));
+        refresh(i);
+    }
 
     void send(MidiMessage m) { m.setTimeStamp(Time::getMillisecondCounterHiRes() * 0.001); apply(m); collector.addMessageToQueue(m); }
     void apply(const MidiMessage& m) {
@@ -237,7 +330,6 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
     void arm(int target) {
         learnTarget = target;
         info.setText("Gerakkan kontrol MIDI...", dontSendNotification);
-        refreshAll();
     }
 
     void handleIncomingMidiMessage(MidiInput*, const MidiMessage& m) override {
@@ -249,7 +341,7 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
             if (learning && learnTarget >= 0 && press) {
                 for (int& x : map) if (x == code) x = -1;
                 map[learnTarget] = code; learnTarget = -1;
-                MessageManager::callAsync([self] { if (self) { self->info.setText("Tersimpan. Klik tujuan lain.", dontSendNotification); self->refreshAll(); } });
+                MessageManager::callAsync([self] { if (self) self->info.setText("Tersimpan. Klik tujuan lain.", dontSendNotification); });
                 return;
             }
             for (int t = 0; t < NT; ++t)
@@ -258,17 +350,15 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
                     if (press || t == tFader)
                         MessageManager::callAsync([self, t, value] {
                             if (!self) return;
-                            if (t == tFader) self->fader.setValue(value / 127.0);
-                            else self->select(t - tPad, false);
+                            if (t == tPrev) self->step(-1);
+                            else if (t == tNext) self->step(1);
+                            else if (t == tFader) self->fader.setValue(value / 127.0);
+                            else self->select(t - tSlot, false);
                         });
                     return;                     // kontrol yang dipetakan tidak ikut berbunyi
                 }
         }
         apply(m); collector.addMessageToQueue(m);
-        if (m.isControllerOfType(11))
-            MessageManager::callAsync([self, v = m.getControllerValue()] {
-                if (self) self->fader.setValue(v / 127.0, dontSendNotification);
-            });
         if (m.isPitchWheel() || m.isControllerOfType(1))
             MessageManager::callAsync([self] {
                 if (!self) return;
@@ -276,6 +366,8 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
                 self->mod.setValue(self->modValue * 127.0f, dontSendNotification);
             });
     }
+
+    void step(int d) { select(((current / NS + d + NB) % NB) * NS + current % NS, false); }
 
     void silence(Slot& s) {
         if (s.sf) tsf_note_off_all(s.sf);
@@ -293,9 +385,9 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
         { const ScopedLock l(lock); if (i != current) silence(*slots[current]); current = i; }
         refresh(old); refresh(i); repaint();
         auto& s = *slots[i];
-        if (s.loaded()) { sendExpression(); return; }
+        if (s.loaded()) return;
         if (s.path.isNotEmpty()) load(i, File(s.path));
-        else if (mayBrowse) browse(i);
+        else if (mayBrowse) listMenu(i);
     }
 
     void browse(int i) {
@@ -317,6 +409,14 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
             if (vst) vst->prepareToPlay(rate, block);
         }
         if (!sf && !vst) { info.setText("Gagal memuat file", dontSendNotification); return; }
+        const bool same = file.getFullPathName() == slots[i]->path;
+        auto* p = props.getUserSettings();
+        if (vst && same) {
+            MemoryBlock state;
+            if (state.fromBase64Encoding(p->getValue("state" + String(i))))
+                vst->setStateInformation(state.getData(), (int) state.getSize());
+        } else if (!same) p->removeValue("state" + String(i));
+        slots[i]->editor.reset();
         {
             const ScopedLock l(lock);
             auto& s = *slots[i];
@@ -324,69 +424,29 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
             s.sf = sf; s.vst = std::move(vst); s.path = file.getFullPathName();
         }
         refresh(i);
-        sendExpression();
     }
 
     void mouseDown(const MouseEvent& e) override {
         rightClick = e.mods.isPopupMenu();
         if (rightClick)
-            for (int i = 0; i < pads.size(); ++i) if (e.eventComponent == pads[i]) editPad(i);
+            for (int i = 0; i < pads.size(); ++i) if (e.eventComponent == pads[i]) editMenu(i);
     }
-
-    void editPad(int i) {
-        auto panel = std::make_unique<PadEditor>(
-            [this, i](Colour c) { slots[i]->colour = c; refresh(i); },
-            [this, i] { browse(i); });
-        CallOutBox::launchAsynchronously(std::move(panel), pads[i]->getBounds(), this);
-    }
-
-    void refreshAll() { for (int i = 0; i < pads.size(); ++i) refresh(i); }
 
     void refresh(int i) {
         const auto& path = slots[i]->path;
         auto* b = pads[i];
-        String text = path.isEmpty() ? "PAD " + String(i + 1) : File(path).getFileNameWithoutExtension();
-        Colour colour(i == current ? 0xffe8333f : 0xff2b3138);
-        if (learning) {
-            const ScopedLock l(mapLock);
-            const int code = map[tPad + i];
-            text << "\n" << (code < 0 ? String("MIDI: -")
-                             : code >= 1000 ? "Note " + MidiMessage::getMidiNoteName(code - 1000, true, true, 3)
-                                            : "CC " + String(code));
-            if (learnTarget == tPad + i) colour = Colour(0xffe08a00);
-            else if (code >= 0) colour = Colour(0xff1f7a5c);
-        }
-        b->setButtonText(text);
-        b->glow = learning ? Colour() : slots[i]->colour;
-        b->selected = i == current;
-        b->setColour(TextButton::buttonColourId, colour);
+        b->setButtonText(path.isEmpty() ? String(i % NS + 1) : File(path).getFileNameWithoutExtension());
+        b->setColour(TextButton::buttonColourId, i == current ? theme[4] : theme[3]);
         b->setColour(TextButton::textColourOffId, Colours::white);
-        b->repaint();
-    }
-
-    // Seret satu pad ke pad lain untuk bertukar posisi (mapping MIDI tetap di posisi pad)
-    void mouseUp(const MouseEvent& e) override {
-        if (learning || e.mods.isPopupMenu() || e.getDistanceFromDragStart() < 10) return;
-        int from = -1, to = -1;
-        const auto point = e.getEventRelativeTo(this).getPosition();
-        for (int i = 0; i < pads.size(); ++i) {
-            if (e.eventComponent == pads[i]) from = i;
-            if (pads[i]->getBounds().contains(point)) to = i;
-        }
-        if (from < 0 || to < 0 || from == to) return;
-        {
-            const ScopedLock l(lock);
-            slots.swap(from, to);
-            if (current == from) current = to;
-            else if (current == to) current = from;
-        }
-        refreshAll();
     }
 
     void prepareToPlay(int n, double r) override {
         const ScopedLock l(lock);
         block = n; rate = r; inter.calloc((size_t) n * 2);
         collector.reset(r);
+        dry.setSize(2, n); dBus.setSize(2, n); rBus.setSize(2, n);
+        delayLine.setSize(2, (int) r + 1); delayLine.clear(); delayPos = 0;
+        reverb.setSampleRate(r); reverb.reset();
         for (auto* s : slots) {
             if (s->sf) tsf_set_output(s->sf, TSF_STEREO_INTERLEAVED, (int) r, 0);
             if (s->vst) s->vst->prepareToPlay(r, n);
@@ -424,35 +484,86 @@ struct MainComp : AudioAppComponent, MidiInputCallback {
             s.vst->processBlock(b, midi);
             for (int c = 0; c < out.getNumChannels(); ++c) out.copyFrom(c, info_.startSample, b, c & 1, 0, n);
         }
+        effects(out, info_.startSample, n);
+        out.applyGain(info_.startSample, n, gain);
+    }
+
+    void effects(AudioBuffer<float>& out, int start, int n) {
+        const int chans = jmin(2, out.getNumChannels());
+        for (int c = 0; c < 2; ++c) dry.copyFrom(c, 0, out, jmin(c, chans - 1), start, n);
+        out.clear(start, n); dBus.clear(); rBus.clear();
+        auto mix = [n](AudioBuffer<float>& to, int at, const AudioBuffer<float>& src) {
+            for (int c = 0; c < jmin(2, to.getNumChannels()); ++c) to.addFrom(c, at, src, c, 0, n);
+        };
+        if (cable[0][0]) mix(dBus, 0, dry);
+        if (cable[0][1]) mix(rBus, 0, dry);
+        if (cable[0][2]) mix(out, start, dry);
+
+        auto runDelay = [&] {
+            const int len = delayLine.getNumSamples();
+            const int d = jlimit(1, len - 1, (int) (fx[0] * rate));
+            for (int i = 0; i < n; ++i) {
+                for (int c = 0; c < 2; ++c) {
+                    const float in = dBus.getSample(c, i);
+                    const float echo = delayLine.getSample(c, (delayPos - d + len) % len);
+                    delayLine.setSample(c, delayPos, in + echo * fx[1]);
+                    dBus.setSample(c, i, in + echo * fx[2]);
+                }
+                delayPos = (delayPos + 1) % len;
+            }
+        };
+        auto runReverb = [&] {
+            Reverb::Parameters q;
+            q.roomSize = fx[3]; q.wetLevel = fx[4] * 0.33f; q.dryLevel = 1.0f - fx[4] * 0.5f;
+            reverb.setParameters(q);
+            reverb.processStereo(rBus.getWritePointer(0), rBus.getWritePointer(1), n);
+        };
+        if (cable[2][0]) {                      // reverb -> delay
+            runReverb(); mix(dBus, 0, rBus);
+            if (cable[2][2]) mix(out, start, rBus);
+            runDelay();
+            if (cable[1][2]) mix(out, start, dBus);
+        } else {                                // delay -> reverb
+            runDelay();
+            if (cable[1][1]) mix(rBus, 0, dBus);
+            if (cable[1][2]) mix(out, start, dBus);
+            runReverb();
+            if (cable[2][2]) mix(out, start, rBus);
+        }
     }
 
     void panel(Graphics& g, Rectangle<int> r, const String& title) {
-        g.setColour(Colour(0xffaab4be)); g.fillRoundedRectangle(r.toFloat(), 5);
-        g.setColour(Colour(0xff39424c)); g.fillRoundedRectangle(r.reduced(4).withTrimmedTop(22).toFloat(), 4);
+        g.setColour(theme[1]); g.fillRoundedRectangle(r.toFloat(), 5);
+        g.setColour(theme[2]); g.fillRoundedRectangle(r.reduced(4).withTrimmedTop(22).toFloat(), 4);
         g.setColour(Colour(0xff14181c)); g.setFont(Font(14.0f, Font::bold));
         g.drawText(title, r.withHeight(27), Justification::centred);
     }
 
     void paint(Graphics& g) override {
-        g.fillAll(Colour(0xff9c1026));
-        g.setColour(Colour(0xff76091b)); g.fillRect(0, 436, getWidth(), 12);
+        g.fillAll(theme[0]);
+        g.setColour(theme[0].darker(0.3f)); g.fillRect(0, 436, getWidth(), 12);
         g.setColour(Colours::white); g.setFont(Font(34.0f, Font::bold | Font::italic));
         g.drawText("V Instrument", getWidth() - 300, 12, 280, 40, Justification::right);
         panel(g, { 14, 66, 230, 100 }, "MIDI LEARN");
-        Rectangle<float> plate(14, 174, 230, 254);                             // alas pitch, mod, fader
-        g.setGradientFill(ColourGradient(Colour(0xff2c2e32), 14, 174, Colour(0xff121315), 14, 428, false));
-        g.fillRoundedRectangle(plate, 10);
-        g.setColour(Colours::white); g.setFont(Font(11.0f, Font::bold));
-        g.drawText("PITCH", 23, 400, 60, 18, Justification::centred);
-        g.drawText("MODULATION", 83, 400, 80, 18, Justification::centred);
-        g.drawText("EXPRESSION", 165, 400, 80, 18, Justification::centred);
+        panel(g, { 14, 174, 76, 254 }, "PITCH");
+        panel(g, { 92, 174, 76, 254 }, "MOD");
+        panel(g, { 170, 174, 74, 254 }, "FADER");
+        for (int b = 0; b < NB; ++b) {
+            panel(g, { 254 + b * 162, 110, 156, 318 }, bankNames[b]);
+            g.setColour(b == current / NS ? Colours::lime : Colour(0xff4a1018));
+            g.fillEllipse(264.0f + b * 162, 119.0f, 9.0f, 9.0f);
+        }
     }
 
     void resized() override {
         learn.setBounds(24, 96, 100, 30); clear.setBounds(134, 96, 100, 30); info.setBounds(20, 130, 218, 28);
-        bend.setBounds(27, 188, 52, 208); mod.setBounds(97, 188, 52, 208); fader.setBounds(183, 188, 44, 208);
-        audioBtn.setBounds(69, 28, 120, 28);      // tengah, di atas MIDI LEARN
-        for (int i = 0; i < pads.size(); ++i) pads[i]->setBounds(254 + (i % 4) * 286, 66 + (i / 4) * 93, 274, 83);
+        bend.setBounds(30, 208, 44, 206); mod.setBounds(108, 208, 44, 206); fader.setBounds(185, 208, 44, 206);
+        const int centre = 254 + (NB * 162 - 6) / 2;           // tengah panel bank
+        prev.setBounds(centre - 70, 68, 44, 34); next.setBounds(centre + 26, 68, 44, 34);
+        audioBtn.setBounds(254, 24, 120, 28);
+        colourBtn.setBounds(384, 24, 100, 28); fxBtn.setBounds(494, 24, 140, 28);
+        wireBtn.setBounds(644, 24, 100, 28); saveBtn.setBounds(754, 24, 100, 28);
+        for (int i = 0; i < pads.size(); ++i) pads[i]->setBounds(264 + (i / NS) * 162, 146 + (i % NS) * 68, 136, 60);
         piano.setBounds(14, 448, getWidth() - 28, 180);
         piano.setKeyWidth((float) piano.getWidth() / 39.0f);   // 39 tuts putih
     }
