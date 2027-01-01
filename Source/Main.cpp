@@ -3510,7 +3510,7 @@ static Image appIcon() {
     return img;
 }
 
-// Menyalin exe ke tempat tetap, lalu membuat shortcut "V Arranger" berikon di desktop
+// Menyalin exe ke tempat tetap, lalu membuat shortcut "V Arranger" berikon di desktop dan Start Menu
 static void makeShortcut() {
    #if JUCE_WINDOWS
     const auto exe = File::getSpecialLocation(File::currentExecutableFile);
@@ -3527,10 +3527,14 @@ static void makeShortcut() {
     o.writeInt((int) png.getDataSize()); o.writeInt(22); o.write(png.getData(), png.getDataSize());
     ico.replaceWithData(o.getData(), o.getDataSize());
 
-    const auto link = File::getSpecialLocation(File::userDesktopDirectory).getChildFile("V Arranger.lnk");
+    // shortcut di Desktop dan di Start Menu (dari sini bisa disematkan ke taskbar)
+    const auto desktop = File::getSpecialLocation(File::userDesktopDirectory);
+    const auto startMenu = File::getSpecialLocation(File::userApplicationDataDirectory).getChildFile("Microsoft/Windows/Start Menu/Programs");
     auto q = [](const File& f) { return "'" + f.getFullPathName().replace("'", "''") + "'"; };
-    const String script = "$s=(New-Object -ComObject WScript.Shell).CreateShortcut(" + q(link) + ");$s.TargetPath=" + q(app)
-        + ";$s.WorkingDirectory=" + q(dir) + ";$s.IconLocation=" + q(ico) + ";$s.Save()";
+    String script = "$w=New-Object -ComObject WScript.Shell;";
+    for (const auto& folder : { desktop, startMenu })
+        script << "$s=$w.CreateShortcut(" << q(folder.getChildFile("V Arranger.lnk")) << ");$s.TargetPath=" << q(app)
+               << ";$s.WorkingDirectory=" << q(dir) << ";$s.IconLocation=" << q(ico) << ";$s.Save();";
     ChildProcess ps;
     if (ps.start(StringArray { "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script }, 0)) ps.waitForProcessToFinish(8000);
    #endif
