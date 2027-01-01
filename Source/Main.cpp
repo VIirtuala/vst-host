@@ -26,7 +26,10 @@ static const int drumNotes[] = { 36, 38, 42 };     // kick, snare, hi-hat
 static File exprFile(const String& path) {
     return File::getSpecialLocation(File::userDocumentsDirectory).getChildFile("V Arranger/Instrument/PCAExpr" + String::toHexString(path.hashCode64()) + ".txt");
 }
-static int savedExpr(const String& path, int fallback) { const auto f = exprFile(path); return f.existsAsFile() ? f.loadFileAsString().getIntValue() : fallback; }
+// satu kali MIDI learn berlaku untuk semua SWAM, kecuali Violin dan Viola
+static bool sharedSwam(const String& path) { return path.containsIgnoreCase("SWAM") && !path.containsIgnoreCase("Violin") && !path.containsIgnoreCase("Viola"); }
+static File swamExprFile() { return exprFile({}).getSiblingFile("PCAExprSWAM.txt"); }
+static int savedExpr(const String& path, int fallback) { const auto f = sharedSwam(path) && swamExprFile().existsAsFile() ? swamExprFile() : exprFile(path); return f.existsAsFile() ? f.loadFileAsString().getIntValue() : fallback; }
 
 // Info VST disimpan ke file supaya plugin tidak perlu dipindai ulang tiap aplikasi dibuka
 static File descFile(const String& path) { return exprFile(path).getSiblingFile("PCADesc" + String::toHexString(path.hashCode64()) + ".xml"); }
@@ -3410,7 +3413,7 @@ private:
             if (e.learning[p]) wasLearning[p] = true;
             else if (wasLearning[p]) {
                 wasLearning[p] = false; const int cc = e.exprCC[p];
-                if (cc >= 0 && e.vst[p]) { const auto f = exprFile(vstPath[p]); f.getParentDirectory().createDirectory(); f.replaceWithText(String(cc)); locked[p] = true; e.relearn(e.vst[p]->getName(), cc); }
+                if (cc >= 0 && e.vst[p]) { const auto f = exprFile(vstPath[p]); f.getParentDirectory().createDirectory(); f.replaceWithText(String(cc)); if (sharedSwam(vstPath[p])) swamExprFile().replaceWithText(String(cc)); locked[p] = true; e.relearn(e.vst[p]->getName(), cc); }
             }
         }
         for (int p = 0; p < 3; ++p) {   // level diubah dari jendela EDIT VST atau dari bank
