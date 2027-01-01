@@ -2644,7 +2644,7 @@ struct Canvas : Component, private Timer {
         Timer::callAfterDelay(800, [drum] { if (drum) drum->preloadDrum(); });
     }
 
-    Rectangle<int> artBox() const { return { 893, 52, 240, 160 }; }   // tetap di tengah layar
+    Rectangle<int> artBox() const { return { 893, 70, 240, 160 }; }   // tetap di tengah layar
     void mouseDrag(const MouseEvent& ev) override {
         if (!draggingArt || ev.eventComponent != this) return;
         const auto p = ev.getPosition() - artGrab;
@@ -2680,16 +2680,16 @@ struct Canvas : Component, private Timer {
         for (auto& r : panels) g.fillRoundedRectangle(r.toFloat(), 6);
         g.setColour(skinNo == 0 ? Colours::black : Colours::white.withAlpha(0.2f));
         for (auto& r : panels) g.drawRoundedRectangle(r.toFloat(), 6.0f, 1.0f);
-        ColourGradient sky(Colour(0xff2a4a96), 490.0f, 44.0f, Colour(0xff1f1f5c), 490.0f, 326.0f, false);   // biru tua seperti contoh, sedikit lebih terang
-        sky.addColour(0.5, Colour(0xff283384));
+        tintNow = tintNow.interpolatedWith(tint, 0.12f);   // pindah warna secara halus
+        const Colour deep = tintNow.darker(0.4f);
+        ColourGradient sky(tintNow.brighter(0.12f), 490.0f, 44.0f, deep, 490.0f, 326.0f, false);
+        sky.addColour(0.5, tintNow);
         g.setGradientFill(sky);
         g.fillRect(490, 44, 1046, 282);
-        for (int k = 0; k < numBars; ++k) {
-            const float h = 4 + bars[k] * 160;
-            const Rectangle<float> r(493 + k * 26.0f, 318 - h, 22.0f, h);
-            const float tone = k / (float) numBars;
-            g.setGradientFill(ColourGradient(Colour::fromHSV(tone, 0.9f, 1.0f, 1.0f), r.getX(), r.getY(), Colour::fromHSV(tone + 0.15f, 0.9f, 0.55f, 1.0f), r.getX(), 318, false));
-            g.fillRect(r);
+        g.setColour(Colours::white.withAlpha(0.22f));   // gelombang suara samar di belakang gambar preview
+        for (int k = 0; k < 61; ++k) {
+            const float h = 10.0f + (float) ((k * 37) % 11) * 2.5f + bars[(k * 7) % numBars] * 160.0f;
+            g.fillRoundedRectangle(711.5f + k * 10.0f, 150.0f - h * 0.5f, 3.0f, h, 1.5f);
         }
         const File art = maker && (isLive() || styleName.isEmpty()) ? maker->pictureFile : File();
         if (art.getFullPathName() != artPath) { artPath = art.getFullPathName(); artImage = art.existsAsFile() ? ImageFileFormat::loadFrom(art) : Image(); }
@@ -2703,10 +2703,10 @@ struct Canvas : Component, private Timer {
         const String styleTitle = styleName.isNotEmpty() ? styleName : styleSel.existsAsFile() ? styleSel.getFileNameWithoutExtension() : String("Belum ada style");
         const String heading = styleTitle + "   |   " + String(e.tempo.load()) + " BPM";
         g.setFont(FontOptions(22.0f, Font::bold));
-        g.setColour(Colours::black.withAlpha(0.7f)); g.drawText(heading, 702, 218, 626, 26, Justification::centred);   // bayangan agar terbaca di atas grafik
-        g.setColour(Colours::white); g.drawText(heading, 700, 216, 626, 26, Justification::centred);
+        g.setColour(Colours::black.withAlpha(0.7f)); g.drawText(heading, 702, 236, 626, 26, Justification::centred);   // bayangan agar terbaca di atas grafik
+        g.setColour(Colours::white); g.drawText(heading, 700, 234, 626, 26, Justification::centred);
         g.setFont(FontOptions(17.0f));
-        g.setColour(Colour(0xff1f1f5c)); g.fillRect(490, 326, 1046, 38);
+        g.setColour(deep); g.fillRect(490, 326, 1046, 38);
         g.setColour(Colours::white);
         g.drawText(info, 500, 334, 736, 24, Justification::left);
         drawPosition(g);
@@ -2774,6 +2774,7 @@ private:
     std::vector<PartVst> warmList; size_t warmPos = 0; StyleCreator::Ticker warmer;
     int lastBank = -1; bool restoring = false;
     std::unique_ptr<PluginWindow> editor[3];
+    Colour tint { 0xff283384 }, tintNow { 0xff283384 };   // warna latar layar utama
     Image picture, artImage; String pictureFor { "?" }, shownName, artPath, bankPic;
     std::unique_ptr<Viewport> list;
     float shownLevel[3] {}; bool locked[3] {}, wasLearning[3] {}; float hue = 0.0f, bars[numBars] {};
@@ -3004,6 +3005,7 @@ private:
     }
     void pickStyle(int i) {
         const File f = styleFiles[i]; if (!f.existsAsFile()) return;
+        if (f != styleSel) tint = Colour::fromHSV(Random::getSystemRandom().nextFloat(), 0.6f, 0.5f, 1.0f);   // ganti style = warna latar acak, tidak mencolok
         styleSel = f; styleDir = f.getParentDirectory(); hue = i / 16.0f;
         styleTracks.clear();
         if (f.hasFileExtension("pcstyle")) { stopLive(); useStyle(f.getFileNameWithoutExtension()); }
@@ -3075,14 +3077,14 @@ private:
         int bar = 1, beat = 1, total = 1; bool intro; String name;
         if (isLive()) { maker->position(bar, beat, total); intro = maker->liveSec < 8; name = StyleCreator::secName(maker->liveSec); }
         else { beat = (e.playing ? e.pos16.load() / 4 : 0) + 1; intro = e.section == Intro; name = sectionNames[e.section]; }
-        const Rectangle<float> box(870.0f, 248.0f, 286.0f, 34.0f);   // tengah, di bawah nama style dan tempo
+        const Rectangle<float> box(870.0f, 266.0f, 286.0f, 34.0f);   // tengah, di bawah nama style dan tempo
         g.setColour(Colours::black.withAlpha(0.8f)); g.fillRoundedRectangle(box, 6.0f);
         g.setColour(Colours::white); g.setFont(FontOptions(13.0f, Font::bold));
-        g.drawText(intro ? name + " COUNT IN" : name, 878, 249, 150, 16, Justification::left);
-        g.drawText("BAR " + String(bar) + " / " + String(total) + (intro ? "  KETUK " + String(beat) : String()), 878, 265, 150, 16, Justification::left);
+        g.drawText(intro ? name + " COUNT IN" : name, 878, 267, 150, 16, Justification::left);
+        g.drawText("BAR " + String(bar) + " / " + String(total) + (intro ? "  KETUK " + String(beat) : String()), 878, 283, 150, 16, Justification::left);
         g.setColour(e.playing && bar == total ? Colour(0xff00e65a) : Colours::white);
         g.setFont(FontOptions(30.0f, Font::bold));
-        g.drawText(intro ? String(bar) : String(bar) + "." + String(beat), 1030, 248, 118, 34, Justification::right);
+        g.drawText(intro ? String(bar) : String(bar) + "." + String(beat), 1030, 266, 118, 34, Justification::right);
     }
     void preview(Graphics& g) {
         const String title = shownName.isNotEmpty() ? shownName : partName[1];
