@@ -2644,7 +2644,7 @@ struct Canvas : Component, private Timer {
         Timer::callAfterDelay(800, [drum] { if (drum) drum->preloadDrum(); });
     }
 
-    Rectangle<int> artBox() const { return { artPos.x, artPos.y, 210, 140 }; }
+    Rectangle<int> artBox() const { return { 893, 52, 240, 160 }; }   // tetap di tengah layar
     void mouseDrag(const MouseEvent& ev) override {
         if (!draggingArt || ev.eventComponent != this) return;
         const auto p = ev.getPosition() - artGrab;
@@ -2657,8 +2657,6 @@ struct Canvas : Component, private Timer {
         file("PCAArtPos.txt").replaceWithText(String(artPos.x) + " " + String(artPos.y));
     }
     void mouseDown(const MouseEvent& ev) override {
-        if (ev.eventComponent == this && !creator && !ev.mods.isPopupMenu() && artImage.isValid() && artBox().contains(ev.getPosition())) {
-            draggingArt = true; artGrab = ev.getPosition() - artPos; }
         for (int i = 0; i < 3; ++i) if (ev.eventComponent == partB[i] && ev.mods.isPopupMenu()) pickInstrument(i);
         for (int i = 0; i < 16; ++i) if (ev.eventComponent == bankB[i] && ev.mods.isPopupMenu()) {   // klik kanan angka bank = edit nama
             select(i); nameBox->setBounds(bankB[i]->getBounds()); nameBox->setVisible(true); nameBox->toFront(false); nameBox->showEditor(); }
@@ -2682,7 +2680,9 @@ struct Canvas : Component, private Timer {
         for (auto& r : panels) g.fillRoundedRectangle(r.toFloat(), 6);
         g.setColour(skinNo == 0 ? Colours::black : Colours::white.withAlpha(0.2f));
         for (auto& r : panels) g.drawRoundedRectangle(r.toFloat(), 6.0f, 1.0f);
-        g.setGradientFill(ColourGradient(Colour::fromHSV(hue, 0.85f, 0.2f, 1.0f), 490, 44, Colour::fromHSV(hue + 0.12f, 0.6f, 0.75f, 1.0f), 1536, 326, false));
+        ColourGradient sky(Colour(0xff2a4a96), 490.0f, 44.0f, Colour(0xff1f1f5c), 490.0f, 326.0f, false);   // biru tua seperti contoh, sedikit lebih terang
+        sky.addColour(0.5, Colour(0xff283384));
+        g.setGradientFill(sky);
         g.fillRect(490, 44, 1046, 282);
         for (int k = 0; k < numBars; ++k) {
             const float h = 4 + bars[k] * 160;
@@ -2693,14 +2693,20 @@ struct Canvas : Component, private Timer {
         }
         const File art = maker && (isLive() || styleName.isEmpty()) ? maker->pictureFile : File();
         if (art.getFullPathName() != artPath) { artPath = art.getFullPathName(); artImage = art.existsAsFile() ? ImageFileFormat::loadFrom(art) : Image(); }
-        if (artImage.isValid()) {   // bisa digeser dengan drag mouse di dalam layar tengah
+        {
             const Rectangle<int> box = artBox();
             g.setColour(Colours::black.withAlpha(0.75f)); g.fillRoundedRectangle(box.toFloat(), 6.0f);
-            g.drawImageWithin(artImage, box.getX() + 4, box.getY() + 4, box.getWidth() - 8, box.getHeight() - 8, RectanglePlacement::centred);
+            if (artImage.isValid()) g.drawImageWithin(artImage, box.getX() + 4, box.getY() + 4, box.getWidth() - 8, box.getHeight() - 8, RectanglePlacement::centred);
             g.setColour(Colours::white.withAlpha(0.7f)); g.drawRoundedRectangle(box.toFloat(), 6.0f, 1.5f);
         }
         preview(g);
-        g.setColour(Colour(0xff43201c)); g.fillRect(490, 326, 1046, 38);
+        const String styleTitle = styleName.isNotEmpty() ? styleName : styleSel.existsAsFile() ? styleSel.getFileNameWithoutExtension() : String("Belum ada style");
+        const String heading = styleTitle + "   |   " + String(e.tempo.load()) + " BPM";
+        g.setFont(FontOptions(22.0f, Font::bold));
+        g.setColour(Colours::black.withAlpha(0.7f)); g.drawText(heading, 702, 218, 626, 26, Justification::centred);   // bayangan agar terbaca di atas grafik
+        g.setColour(Colours::white); g.drawText(heading, 700, 216, 626, 26, Justification::centred);
+        g.setFont(FontOptions(17.0f));
+        g.setColour(Colour(0xff1f1f5c)); g.fillRect(490, 326, 1046, 38);
         g.setColour(Colours::white);
         g.drawText(info, 500, 334, 736, 24, Justification::left);
         drawPosition(g);
@@ -3069,14 +3075,14 @@ private:
         int bar = 1, beat = 1, total = 1; bool intro; String name;
         if (isLive()) { maker->position(bar, beat, total); intro = maker->liveSec < 8; name = StyleCreator::secName(maker->liveSec); }
         else { beat = (e.playing ? e.pos16.load() / 4 : 0) + 1; intro = e.section == Intro; name = sectionNames[e.section]; }
-        const Rectangle<float> box(1246.0f, 328.0f, 286.0f, 34.0f);   // kanan bawah, di bawah garis grafik
+        const Rectangle<float> box(870.0f, 248.0f, 286.0f, 34.0f);   // tengah, di bawah nama style dan tempo
         g.setColour(Colours::black.withAlpha(0.8f)); g.fillRoundedRectangle(box, 6.0f);
         g.setColour(Colours::white); g.setFont(FontOptions(13.0f, Font::bold));
-        g.drawText(intro ? name + " COUNT IN" : name, 1254, 329, 150, 16, Justification::left);
-        g.drawText("BAR " + String(bar) + " / " + String(total) + (intro ? "  KETUK " + String(beat) : String()), 1254, 345, 150, 16, Justification::left);
+        g.drawText(intro ? name + " COUNT IN" : name, 878, 249, 150, 16, Justification::left);
+        g.drawText("BAR " + String(bar) + " / " + String(total) + (intro ? "  KETUK " + String(beat) : String()), 878, 265, 150, 16, Justification::left);
         g.setColour(e.playing && bar == total ? Colour(0xff00e65a) : Colours::white);
         g.setFont(FontOptions(30.0f, Font::bold));
-        g.drawText(intro ? String(bar) : String(bar) + "." + String(beat), 1406, 328, 118, 34, Justification::right);
+        g.drawText(intro ? String(bar) : String(bar) + "." + String(beat), 1030, 248, 118, 34, Justification::right);
     }
     void preview(Graphics& g) {
         const String title = shownName.isNotEmpty() ? shownName : partName[1];
