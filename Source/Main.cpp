@@ -29,7 +29,7 @@ static File exprFile(const String& path) {
 // satu kali MIDI learn berlaku untuk semua SWAM, kecuali Violin dan Viola
 static bool sharedSwam(const String& path) { return path.containsIgnoreCase("SWAM") && !path.containsIgnoreCase("Violin") && !path.containsIgnoreCase("Viola"); }
 static File swamExprFile() { return exprFile({}).getSiblingFile("PCAExprSWAM.txt"); }
-static int savedExpr(const String& path, int fallback) { const auto f = sharedSwam(path) && swamExprFile().existsAsFile() ? swamExprFile() : exprFile(path); return f.existsAsFile() ? f.loadFileAsString().getIntValue() : fallback; }
+static int savedExpr(const String& path, int fallback) { const auto f = sharedSwam(path) && swamExprFile().existsAsFile() ? swamExprFile() : exprFile(path); const int cc = f.existsAsFile() ? f.loadFileAsString().getIntValue() : fallback; return cc < 0 && sharedSwam(path) ? 73 : cc; }   // 73 = bawaan fader, tanpa MIDI learn
 
 // Info VST disimpan ke file supaya plugin tidak perlu dipindai ulang tiap aplikasi dibuka
 static File descFile(const String& path) { return exprFile(path).getSiblingFile("PCADesc" + String::toHexString(path.hashCode64()) + ".xml"); }
@@ -185,6 +185,7 @@ public:
         vmidi[p].addEvent(MidiMessage::allNotesOff(1), 0);
     }
     bool swam[3] {}, tSwam[22] {}; int tCC[22] {}, tVal[22] {};
+    bool mirror[3] {};   // SWAM selain Violin/Viola: expression dikirim juga ke CC fader
     bool moved[3] {}, fresh[3] {}; int kick[3] {};   // moved: fader sudah digerakkan; kick: sisa waktu "membangunkan" expression
     // Kirim expression dengan nilai yang berubah, supaya SWAM membacanya walau fader belum disentuh
     void nudge(int p) {
@@ -200,6 +201,7 @@ public:
     void setVst(int p, AudioPluginInstance* v) {
         clearFx(p); if (v && v != vst[p]) { const ScopedLock l(lock); v->reset(); }
         swam[p] = v && v->getName().containsIgnoreCase("SWAM");
+        mirror[p] = v && sharedSwam(v->getName());
         if (v && (v->getSampleRate() != rate || v->getBlockSize() < block)) v->prepareToPlay(rate, block);
         const bool ad2 = v && v->getName().containsIgnoreCase("Addictive Drums");
         const ScopedLock l(lock); vst[p] = v; vmidi[p].clear(); vChoke[p].reset(ad2); quiet(p);
@@ -539,6 +541,11 @@ public:
                     const int half = jmax(1, (int) (rate * 0.5)), before = kick[p];
                     kick[p] = jmax(0, before - n);
                     if (before / half != kick[p] / half) nudge(p);
+                }
+                if (const int cc = exprCC[p]; mirror[p] && cc >= 0 && cc != 11) {   // SWAM bisa memakai CC 11 atau CC fader
+                    MidiBuffer extra;
+                    for (const auto meta : vmidi[p]) { const auto m = meta.getMessage(); if (m.isControllerOfType(11)) extra.addEvent(MidiMessage::controllerEvent(1, cc, m.getControllerValue()), meta.samplePosition); }
+                    vmidi[p].addEvents(extra, 0, -1, 0);
                 }
                 vChoke[p].run(vmidi[p], n, (int) (rate * crashSeconds));
                 vst[p]->processBlock(vbuf, vmidi[p]);
