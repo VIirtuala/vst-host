@@ -1297,6 +1297,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
             for (int i = (int) v.size(); --i >= 0;) if (v[i].track == o.track && rect(v[i], o.cur).contains(from)) { hit = i; break; }
             resizing = 0; adding = !right && (ev.mods.isCommandDown() || ev.mods.isShiftDown());
             if (right) return;
+            if (hit >= 0 && !o.playing) o.blip(v[hit].key, v[hit].vel);   // klik kiri pada not = bunyikan
             if (adding) {   // CTRL / SHIFT: tambah atau lepas dari blok
                 if (hit >= 0) { v[hit].sel = !v[hit].sel; if (!v[hit].sel) hit = -1; }
                 kept.clear(); for (auto& s : o.secs) for (auto& n : s.notes) kept.push_back(n.sel);
@@ -1379,7 +1380,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
                     if (hit >= 0 && !v[hit].sel) { o.clearSel(); v[hit].sel = true; }
                     o.editMenu(jmax(0.0, o.localBeat(from.x)));
                 } else if (!adding) {
-                    if (o.drawMode) { if (hit >= 0 && hit < (int) v.size()) { v.erase(v.begin() + hit); o.silence(); } }
+                    if (o.drawMode) { if (hit >= 0 && hit < (int) v.size()) { v.erase(v.begin() + hit); if (o.playing) o.silence(); } }
                     else { o.clearSel(); if (hit >= 0) v[hit].sel = true; else o.seek(o.localBeat(from.x)); }   // klik kosong: pilih posisi awal play
                 }
             }
@@ -2045,9 +2046,9 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         e.cSetup(i, strip(i)->inst.getSelectedItemIndex(), (float) strip(i)->vol.getValue(), i == 0 || i == 7 || i >= padBase); }
     bool audible(int t) { if (t >= padBase) return !strip(t)->mute.getToggleState(); bool any = false; for (auto* s : strips) any = any || s->solo.getToggleState(); return !strip(t)->mute.getToggleState() && (!any || strip(t)->solo.getToggleState()); }
     void blip(int key, int vel) {
-        const int t = track; e.cNote(t, key, vel / 127.0f);
+        const int t = track; setup(t); e.wake(); e.cNote(t, key, vel / 127.0f);
         Component::SafePointer<StyleCreator> safe(this);
-        Timer::callAfterDelay(200, [safe, t, key] { if (safe) safe->e.cNote(t, key, 0); });
+        Timer::callAfterDelay(400, [safe, t, key] { if (safe) safe->e.cNote(t, key, 0); });
     }
     void setDraw(bool d) { drawMode = d; tool[0].setToggleState(!d, dontSendNotification); tool[1].setToggleState(d, dontSendNotification); }
     void focus(int i) {   // section aktif berganti, blok not tetap
