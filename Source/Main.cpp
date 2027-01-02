@@ -1,3 +1,4 @@
+#include <future>
 #include <set>
 #include <map>
 #include <array>
@@ -467,11 +468,15 @@ public:
     ~Engine() override { closeBanks(); }
 
     // Menambah SoundFont; yang sudah dimuat tetap ada
-    bool load(const File& file) {
-        { const ScopedLock l(lock); for (auto& b : banks) if (b->file == file) return true; }
+    // baca + urai file SF2; tidak menyentuh Engine, jadi aman dijalankan di thread terpisah
+    static tsf* readFont(const File& file) {
         MemoryBlock data;
-        if (!file.loadFileAsData(data)) return false;
-        auto* f = tsf_load_memory(data.getData(), (int) data.getSize());
+        if (!file.loadFileAsData(data)) return nullptr;
+        return tsf_load_memory(data.getData(), (int) data.getSize());
+    }
+    bool load(const File& file, tsf* ready = nullptr) {
+        { const ScopedLock l(lock); for (auto& b : banks) if (b->file == file) { if (ready) tsf_close(ready); return true; } }
+        auto* f = ready != nullptr ? ready : readFont(file);
         if (f == nullptr) return false;
         auto* st = tsf_copy(f);   // memakai sampel yang sama, memori tidak jadi dua kali
         if (st == nullptr) { tsf_close(f); return false; }
@@ -2795,9 +2800,18 @@ struct Canvas : Component, private Timer {
     void loadSounds() {
         message = "Siap";
         StringArray fonts; fonts.addLines(file("PCArrangerSF2.txt").loadFileAsString());
-        for (auto& path : fonts) if (File::isAbsolutePath(path) && File(path).existsAsFile()) loadFont(File(path));
+        const auto t0 = Time::getMillisecondCounter();
+        std::vector<File> files; std::vector<std::future<tsf*>> jobs;   // semua SoundFont dibaca bersamaan
+        for (auto& path : fonts) if (File::isAbsolutePath(path) && File(path).existsAsFile()) {
+            files.push_back(File(path)); jobs.push_back(std::async(std::launch::async, Engine::readFont, File(path))); }
+        for (size_t i = 0; i < files.size(); ++i) loadFont(files[i], jobs[i].get());   // urutan preset tetap sama
+        const auto t1 = Time::getMillisecondCounter();
         ensureMaker(); maker->report = [this](const String& m) { message = m; };
         restoreSession();   // yang terakhir dipakai dulu
+        const auto t2 = Time::getMillisecondCounter();
+        String times = "SoundFont: " + String((int) (t1 - t0)) + " ms\nStyle + sesi: " + String((int) (t2 - t1)) + " ms\n";
+        for (auto& f : files) times << f.getFileName() << " = " << String(f.getSize() / 1048576.0, 1) << " MB\n";
+        file("PCAWaktuLoad.txt").replaceWithText(times);
         warmBanks();        // sisanya menyusul
         Component::SafePointer<StyleCreator> drum(maker.get());
         Timer::callAfterDelay(800, [drum] { if (drum) drum->preloadDrum(); });
@@ -3099,8 +3113,8 @@ private:
     }
     void soon() { message = "Fitur ini belum tersedia"; }
     static File file(const String& n) { return File::getSpecialLocation(File::userApplicationDataDirectory).getChildFile(n); }
-    void loadFont(const File& f) {
-        const bool ok = e.load(f);
+    void loadFont(const File& f, tsf* ready = nullptr) {
+        const bool ok = e.load(f, ready);
         if (ok) { file("PCArrangerSF2.txt").replaceWithText(e.fontPaths().joinIntoString("\n")); for (int p = 0; p < 3; ++p) setInstrument(p, inst[p]);
             if (maker) { maker->refreshInstruments(); if (maker->liveOn) for (int i = 0; i < maker->tracks; ++i) maker->setup(i); maker->setupPads(); } }
         message = ok ? "SoundFont: " + f.getFileName() : String("Gagal memuat SoundFont");
