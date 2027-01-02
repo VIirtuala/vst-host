@@ -9,6 +9,21 @@
 #include <complex>
 using namespace juce;
 
+// ---- pencatat waktu muat: %APPDATA%/PCAWaktuLoad.txt (hanya 60 detik pertama) ----
+static const uint32 appStart = Time::getMillisecondCounter();
+struct Stopwatch {
+    String what; uint32 t0 = Time::getMillisecondCounter();
+    Stopwatch(const String& w) : what(w) {}
+    ~Stopwatch() {
+        const uint32 now = Time::getMillisecondCounter();
+        if (now - appStart > 60000) return;
+        static bool first = true;
+        const auto f = File::getSpecialLocation(File::userApplicationDataDirectory).getChildFile("PCAWaktuLoad.txt");
+        if (first) { first = false; f.deleteFile(); }
+        f.appendText("mulai " + String((int) (t0 - appStart)) + " ms, lama " + String((int) (now - t0)) + " ms : " + what + "\n");
+    }
+};
+
 #if JUCE_WINDOWS   // untuk menutup aplikasi seketika (tanpa membongkar VST satu per satu)
 extern "C" __declspec(dllimport) void* __stdcall GetCurrentProcess();
 extern "C" __declspec(dllimport) int __stdcall TerminateProcess(void*, unsigned int);
@@ -1986,6 +2001,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         strip(i)->efx.setButtonText(rev[i] && dly[i] ? "REVERB + DELAY" : rev[i] ? "REVERB" : dly[i] ? "DELAY" : "ADD EFX");
     }
     std::unique_ptr<AudioPluginInstance> createVst(const String& path, const String& state, String& error) {
+        const Stopwatch sw("VST style " + File(path).getFileNameWithoutExtension());
         if (descs.count(path) == 0) {
             PluginDescription d; if (describe(vst3, path, d)) descs[path] = d;
         }
@@ -2023,6 +2039,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     }
     // ---- siapkan satu Addictive Drums 2 saat aplikasi dibuka ----
     void preloadDrum() {
+        const Stopwatch sw("siapkan Addictive Drums");
         for (auto& path : vstPaths) if (path.containsIgnoreCase("Addictive Drums")) {
             const String key = poolKey(path, String()); String error;
             for (int i = 0; i < slots; ++i) if (tp[i] && tpPath[i] == path) return;   // sudah dimuat style
@@ -2540,6 +2557,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         current = old; saveDir = dir; title.setText(name, dontSendNotification); lastXml.clear();
     }
     void loadStyle(const File& file) {
+        const Stopwatch sw("style " + file.getFileName());
             const auto x = parseXML(file);
             if (!x || !x->hasTagName("STYLE")) return;
             stopPlay(); for (int i = 0; i < maxTracks; ++i) if (dirty[i]) grab(i);
@@ -2798,20 +2816,15 @@ struct Canvas : Component, private Timer {
     }
 
     void loadSounds() {
+        const Stopwatch sw("SoundFont + sesi");
         message = "Siap";
         StringArray fonts; fonts.addLines(file("PCArrangerSF2.txt").loadFileAsString());
-        const auto t0 = Time::getMillisecondCounter();
         std::vector<File> files; std::vector<std::future<tsf*>> jobs;   // semua SoundFont dibaca bersamaan
         for (auto& path : fonts) if (File::isAbsolutePath(path) && File(path).existsAsFile()) {
             files.push_back(File(path)); jobs.push_back(std::async(std::launch::async, Engine::readFont, File(path))); }
         for (size_t i = 0; i < files.size(); ++i) loadFont(files[i], jobs[i].get());   // urutan preset tetap sama
-        const auto t1 = Time::getMillisecondCounter();
         ensureMaker(); maker->report = [this](const String& m) { message = m; };
         restoreSession();   // yang terakhir dipakai dulu
-        const auto t2 = Time::getMillisecondCounter();
-        String times = "SoundFont: " + String((int) (t1 - t0)) + " ms\nStyle + sesi: " + String((int) (t2 - t1)) + " ms\n";
-        for (auto& f : files) times << f.getFileName() << " = " << String(f.getSize() / 1048576.0, 1) << " MB\n";
-        file("PCAWaktuLoad.txt").replaceWithText(times);
         warmBanks();        // sisanya menyusul
         Component::SafePointer<StyleCreator> drum(maker.get());
         Timer::callAfterDelay(800, [drum] { if (drum) drum->preloadDrum(); });
@@ -3365,6 +3378,7 @@ private:
     AudioPluginInstance* fetch(int p, const String& path, const String& state) {
         const String key = keyOf(p, path, state);
         if (pool.count(key)) return pool[key].get();
+        const Stopwatch sw("VST tangan " + File(path).getFileNameWithoutExtension());
         AudioPluginFormatManager fm; fm.addFormat(new VST3PluginFormat());
         String error = "bukan VST3 instrumen";
         PluginDescription d;
@@ -3403,6 +3417,7 @@ private:
         keep("PCASession.txt").replaceWithText(v.joinIntoString("\n"));
     }
     void restoreSession() {
+        const Stopwatch sw("sesi terakhir (bank + VST tangan)");
         StringArray v; v.addLines(keep("PCASession.txt").loadFileAsString());
         if (v.size() < 8) return;
         restoring = true;
@@ -3734,6 +3749,7 @@ public:
     void resized() override { canvas->setTransform(AffineTransform::scale(getWidth() / 1900.0f, getHeight() / 912.0f)); }
 private:
     void startSound() {
+        const Stopwatch sw("audio, MIDI, SoundFont, sesi (total)");
         auto xml = parseXML(settings());
         dm.initialise(0, 2, xml.get(), true);
         for (auto& d : MidiInput::getAvailableDevices())   // hanya "LKMK3 MIDI" dan "MIDIIN2 (LKMK3 MIDI)"
