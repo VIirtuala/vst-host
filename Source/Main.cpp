@@ -157,7 +157,7 @@ public:
     float ring[2048] {}; std::atomic<int> ringPos { 0 };
     std::atomic<bool> learning[3];
     std::atomic<float> energy[12] {};
-    std::vector<int> mapped, midiHits; bool midiLearning = false;   // dijaga oleh lock
+    std::vector<int> mapped, midiHits; std::map<int, uint32> lastHit; bool midiLearning = false;   // dijaga oleh lock
     IIRFilter eqFilter[2][6]; float eqDb[6] {};
     float fadeGain = 1.0f, fadeStep = 0.0f;
     Master master;
@@ -691,11 +691,15 @@ private:
     bool control(const MidiMessage& m) {
         int type = 0, number = 0; bool press = false;
         if (m.isNoteOnOrOff()) { type = 0x90; number = m.getNoteNumber(); press = m.isNoteOn(); }
-        else if (m.isController()) { type = 0xb0; number = m.getControllerNumber(); press = m.getControllerValue() >= 64; }
+        else if (m.isController()) { type = 0xb0; number = m.getControllerNumber(); press = m.getControllerValue() > 0; }
         else if (m.isProgramChange()) { type = 0xc0; number = m.getProgramChangeNumber(); press = true; }
         else return false;
         const int id = ((type | (m.getChannel() - 1)) << 8) | number;
         const bool known = std::find(mapped.begin(), mapped.end(), id) != mapped.end();
+        if (m.isController() && (known || midiLearning)) {   // satu ketukan = satu aksi
+            if (!press) lastHit.erase(id);
+            else { const auto now = Time::getMillisecondCounter(); const auto it = lastHit.find(id); press = it == lastHit.end() || now - it->second > 150; lastHit[id] = now; }
+        }
         if (press && (known || midiLearning)) { midiHits.push_back(id); return true; }
         return known;
     }
@@ -1796,9 +1800,11 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     }
     void liveSelect(int i) {
         if (i >= 8 && i < 16) liveVar = i;
-        if (running && i < numSec && secs[i].onBar) {   // On bar: langsung pindah, posisi ketukan diteruskan
+        if (running && i < numSec) {   // semua section langsung pindah saat diketuk
+            if (i == liveSec) { liveNext = -1; return; }
             const double heard = jmax(0.0, livePos - (double) (liveAt - e.clock.load()) / samplesPerBeat(e.tempo));
-            liveSilence(); livePos = std::fmod(heard, secs[i].bars * barLen()) - nudgeBeat; liveAt = e.clock.load(); liveSec = i; liveNext = -1; }
+            liveSilence(); const bool fromStart = i < 8 || i >= 21;   // Intro / Ending mulai dari bar pertama
+            livePos = std::fmod(heard, fromStart ? barLen() : secs[i].bars * barLen()) - nudgeBeat; liveAt = e.clock.load(); liveSec = i; liveNext = -1; }
         else if (running) liveNext = i; else liveSec = i;
     }
     void liveSilence() { plusSec = -1; for (auto& v : voices) e.cNote(v.track, v.key, 0); voices.clear(); for (int t = 0; t < tracks; ++t) { e.flush(t); e.ctrlReset(t); } }
@@ -2688,7 +2694,7 @@ struct Canvas : Component, private Timer {
             const uint32 off = i < 8 ? 0xff7fd4ff : i < 16 ? 0xff7ee87e : i < 20 ? 0xffffd800 : i == 20 ? 0xffff8c00 : 0xffc4143c;
             const uint32 on  = i < 8 ? 0xffb8ecff : i < 16 ? 0xffb4ffb4 : i < 20 ? 0xffffff4d : i == 20 ? 0xffffab33 : 0xffff2d55;
             auto* b = partsB[i] = add(new LampButton(parts[i], Colour(off), Colour(on)), { 10 + i * 1888 / 25, 824, 73, 66 });
-            b->onClick = [this, s, i] { if (isLive()) maker->liveSelect(i); else if (s < 0) soon(); else if (e.playing) e.pending = s; else e.section = s; };
+            b->onClick = [this, s, i] { if (isLive()) maker->liveSelect(i); else if (s < 0) soon(); else { e.pending = -1; e.section = s; } };
             if (s >= 0) secBtn[s] = b;
         }
         auto* editPic = btn("EDIT", { 1566, 177, 42, 18 }, [this] {   // ganti / hapus gambar preview
@@ -2723,6 +2729,7 @@ struct Canvas : Component, private Timer {
         applySkin();
         show(false);
         startTimerHz(30);
+        hitPoll.f = [this] { pollHits(); }; hitPoll.startTimer(4);
     }
 
     void loadSounds() {
@@ -2908,6 +2915,13 @@ private:
         else if (a < 40) target = partsB[21 + a - 37];        // Ending 1-3
         else { TextButton* t[] = { syncA, syncB, play, resetT, acmp, stopB, panicB }; target = t[a - 40]; }
         if (target && target->onClick) target->onClick();
+    }
+    StyleCreator::Ticker hitPoll;
+    void pollHits() {
+        for (int code : e.takeHits()) {
+            if (learnBox && learnMidi && waiting >= 0) { assign(true, waiting, code); waiting = -1; refreshLearn(); }
+            else for (int a = 18; a < numActions; ++a) if (midiMap[a] == code) { perform(a); break; }
+        }
     }
     static File mapFile(bool midi) { return file(midi ? "PCAMidiMap.txt" : "PCAPcKeys.txt"); }
     void loadMap(bool midi) {
@@ -3582,10 +3596,6 @@ private:
         auto* focused = Component::getCurrentlyFocusedComponent();
         if (isShowing() && (focused == nullptr || focused->isParentOf(this)) && Process::isForegroundProcess()
             && getPeer() != nullptr && getPeer()->isFocused()) grabKeyboardFocus();
-        for (int code : e.takeHits()) {
-            if (learnBox && learnMidi && waiting >= 0) { assign(true, waiting, code); waiting = -1; refreshLearn(); }
-            else for (int a = 18; a < numActions; ++a) if (midiMap[a] == code) { perform(a); break; }
-        }
         for (int p = 0; p < 3; ++p) {   // hasil MIDI learn langsung disimpan
             if (e.learning[p]) wasLearning[p] = true;
             else if (wasLearning[p]) {
