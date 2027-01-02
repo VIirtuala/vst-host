@@ -1469,6 +1469,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
             o.grabKeyboardFocus();
             const double t = (ev.x + o.view.getViewPositionX()) / o.ppb;
             if (o.cur < numSec) o.focus(o.secAt(t));
+            if (ev.mods.isPopupMenu() && ev.y < head) { o.headerMenu(o.cur); return; }   // klik kanan judul merah
             if (ev.y >= head) { o.seek(t - o.secStart(o.cur)); return; }
             // klik judul merah: blok semua not track ini di section itu (CTRL/SHIFT = tambah)
             if (!ev.mods.isCommandDown() && !ev.mods.isShiftDown()) o.clearSel();
@@ -1554,9 +1555,11 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     void commit() {   // simpan satu langkah setiap kali not / jumlah bar selesai diubah
         if (ModifierKeys::currentModifiers.isAnyMouseButtonDown() || !recording.empty()) return;
         auto note = [](const CNote& a, const CNote& b) { return a.track == b.track && a.key == b.key && a.start == b.start && a.len == b.len && a.vel == b.vel; };
+        auto event = [](const CEvent& a, const CEvent& b) { return a.track == b.track && a.type == b.type && a.start == b.start && a.val == b.val; };
         bool same = true;
         for (int i = 0; same && i < numAll; ++i)
-            same = secs[i].bars == last[(size_t) i].bars && std::equal(secs[i].notes.begin(), secs[i].notes.end(), last[(size_t) i].notes.begin(), last[(size_t) i].notes.end(), note);
+            same = secs[i].bars == last[(size_t) i].bars && std::equal(secs[i].notes.begin(), secs[i].notes.end(), last[(size_t) i].notes.begin(), last[(size_t) i].notes.end(), note)
+                && std::equal(secs[i].events.begin(), secs[i].events.end(), last[(size_t) i].events.begin(), last[(size_t) i].events.end(), event);
         if (same) return;
         history.push_back(std::move(last)); last = snapshot();
         if (history.size() > 100) history.erase(history.begin());
@@ -1566,7 +1569,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         if (history.empty()) return;
         silence(); grid.drawing = grid.hit = -1; grid.resizing = 0; grid.moving.clear();
         last = std::move(history.back()); history.pop_back();
-        for (int i = 0; i < numAll; ++i) { secs[i].bars = last[(size_t) i].bars; secs[i].notes = last[(size_t) i].notes; }
+        for (int i = 0; i < numAll; ++i) { secs[i].bars = last[(size_t) i].bars; secs[i].notes = last[(size_t) i].notes; secs[i].events = last[(size_t) i].events; }
         clearSel(); fit();
     }
     void zoomRows(float delta, int y) {   // zoom atas-bawah, not di bawah mouse tetap di tempat
@@ -2085,12 +2088,35 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         if (to >= numSec) for (auto& n : secs[to].notes) n.track = padBase + to - numSec;
         clearSel(); pos = 0; fit();
     }
+    void headerMenu(int i) {
+        PopupMenu m;
+        m.addItem("Delete 1 bar (" + secName(i) + ")", secs[i].bars > 1.0, false, [this, i] { deleteBar(i); });
+        m.showMenuAsync(PopupMenu::Options());
+    }
+    void deleteBar(int i) {   // buang 1 bar paling akhir beserta isinya; MIDI Plus ikut maju
+        auto& c = secs[i];
+        if (c.bars <= 1.0) return;
+        commit(); silence(); grid.drawing = grid.hit = -1; grid.resizing = 0; grid.moving.clear();
+        const double bl = barLen(), oldEnd = c.bars * bl, newEnd = oldEnd - bl;
+        const bool plus = i < numSec && c.midiPlus > 0;
+        auto gone = [=](double t) { return t >= newEnd - 0.001 && !(plus && t >= oldEnd - 0.001); };
+        c.notes.erase(std::remove_if(c.notes.begin(), c.notes.end(), [&](const CNote& n) { return gone(n.start); }), c.notes.end());
+        c.events.erase(std::remove_if(c.events.begin(), c.events.end(), [&](const CEvent& ev) { return gone(ev.start); }), c.events.end());
+        for (auto& n : c.notes) {
+            if (n.start < newEnd) n.len = jmin(n.len, newEnd - n.start);   // not yang melewati batas dipotong
+            else if (plus) n.start -= bl;
+        }
+        if (plus) for (auto& ev : c.events) if (ev.start >= oldEnd - 0.001) ev.start -= bl;
+        c.bars -= 1.0;
+        clearSel(); pos = 0; fit(); commit();
+    }
     void sectionMenu(int i) {
         PopupMenu bar, mp, to, dest, copy, m;
         auto chooseBars = [this, i](double v) { setBars(i, v); };
         const double now = secs[i].bars;
-        bar.addItem("Tambah 0,5", [=] { chooseBars(now + 0.5); }); bar.addItem("Kurangi 0,5", now > 0.5, false, [=] { chooseBars(now - 0.5); });
-        for (double v : { 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 8.0, 16.0, 32.0, 64.0, 100.0, 999.0 }) bar.addItem(String(v) + " bar", true, now == v, [=] { chooseBars(v); });
+        bar.addItem("Kurangi 0,5", now > 0.5, false, [=] { chooseBars(now - 0.5); });
+        bar.addSeparator();
+        for (double v : { 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 8.0, 16.0, 32.0, 64.0, 100.0, 999.0 }) bar.addItem("Tambah " + String(v) + " bar", [=] { chooseBars(now + v); });
         for (int v = 0; v <= 4; ++v) mp.addItem(v == 0 ? String("Off") : String(v) + " bar", true, secs[i].midiPlus == v, [this, i, v] { silence(); secs[i].midiPlus = v; fit(); });
         auto go = [this, i](int d) { secs[i].dest = d; };
         for (int k = 0; k < numSec; ++k) if (k != i) to.addItem(secName(k), true, secs[i].dest == k + 2, [=] { go(k + 2); });
@@ -2106,23 +2132,12 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
             }
             m.addSeparator();
         }
-        m.addSubMenu("Bar (" + String(now) + ")", bar); m.addItem("Ketik jumlah bar...", [this, i] { askBars(i); });
+        m.addSubMenu("Bar (" + String(now) + ")", bar);
         if (i < numSec) { m.addSubMenu("MIDI Plus", mp); m.addSubMenu("Tujuan", dest); }
         for (int k = i < numSec ? 0 : numSec; k < (i < numSec ? numSec : numAll); ++k) if (k != i) copy.addItem(secName(k) + " (" + barText(secs[k].bars) + " bar)", !secs[k].notes.empty(), false, [this, i, k] { copySection(k, i); });
         m.addSubMenu("Copy dari", copy);
         if (i >= numSec && padItems) padItems(m, i - numSec);
         m.showMenuAsync(PopupMenu::Options().withTargetComponent(i < numSec ? secB[i] : padB[i - numSec]));
-    }
-    void askBars(int i) {
-        auto* w = new AlertWindow("Jumlah bar " + secName(i), "Ketik jumlah bar (boleh 32, 100, atau lebih)", MessageBoxIconType::NoIcon, this);
-        w->addTextEditor("bars", String(secs[i].bars));
-        w->getTextEditor("bars")->setInputRestrictions(7, "0123456789.,");
-        w->addButton("OK", 1, KeyPress(KeyPress::returnKey)); w->addButton("Batal", 0, KeyPress(KeyPress::escapeKey));
-        Component::SafePointer<StyleCreator> safe(this);
-        w->enterModalState(true, ModalCallbackFunction::create([safe, w, i](int result) {
-            const double v = w->getTextEditorContents("bars").replaceCharacter(',', '.').getDoubleValue();
-            if (safe && result == 1 && v > 0) { safe->setBars(i, v); }
-        }), true);
     }
     void importMidi(const File& file, double at) {
         FileInputStream in(file); MidiFile mf;
