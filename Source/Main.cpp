@@ -1823,8 +1823,9 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     }
     // Bunyikan not panjang yang seharusnya sedang berbunyi di posisi ini, supaya tidak hening
     void liveChase() {
+        liveAcmp = e.acmp;
         for (auto& n : secs[liveSec].notes) {
-            if (isPerc(n.track) || !audible(n.track) || n.start > livePos || n.start + n.len <= livePos + 0.1) continue;
+            if (isPerc(n.track) || drumTrack(n.track) || acmpOff(n.track) || !audible(n.track) || n.start > livePos || n.start + n.len <= livePos + 0.1) continue;
             const auto m = faded(n, liveSec); const int k = liveKey(m);
             if (m.vel <= 0) continue;
             setup(m.track); e.cNote(m.track, k, m.vel / 127.0f); voices.push_back({ m.track, k, m.start + m.len, m, -1, ++voiceId });
@@ -1867,7 +1868,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     void liveEvents(double from, double to, double limit) {   // limit: titik pindah / akhir section
         for (auto& c : secs[liveSec].events) if (c.start > from && c.start <= to && c.start < limit && !isPerc(c.track) && audible(c.track)) e.schedule(atBeat(c.start), Engine::dueCtl, c.track, c.type, (float) c.val);
         for (auto& n : secs[liveSec].notes)
-            if (n.start > from && n.start <= to && n.start < limit && audible(n.track)) {
+            if (n.start > from && n.start <= to && n.start < limit && audible(n.track) && !acmpOff(n.track)) {
                 const auto m = faded(n, liveSec); const int k = liveKey(m), id = ++voiceId; e.schedule(atBeat(m.start), Engine::dueOn, m.track, k, m.vel / 127.0f, id); voices.push_back({ m.track, k, m.start + m.len, m, -1, id });
             }
         if (plusSec >= 0) {   // not MIDI Plus dari section sebelumnya
@@ -1876,7 +1877,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
             for (auto& c : secs[plusSec].events) if (due(c.start - off) && !isPerc(c.track) && audible(c.track)) e.schedule(atBeat(c.start - off), Engine::dueCtl, c.track, c.type, (float) c.val);
             for (auto n : secs[plusSec].notes) {
                 n = faded(n, plusSec); n.start -= off;
-                if (due(n.start) && audible(n.track)) {
+                if (due(n.start) && audible(n.track) && !acmpOff(n.track)) {
                     const int k = liveKey(n), id = ++voiceId; e.schedule(atBeat(n.start), Engine::dueOn, n.track, k, n.vel / 127.0f, id); voices.push_back({ n.track, k, n.start + n.len, n, -1, id });
                 }
             }
@@ -1893,15 +1894,26 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         total = jmax(1, (int) std::ceil(secs[liveSec].bars - 0.01));
         bar = jlimit(1, total, (int) (p / b) + 1); beat = (int) std::fmod(p, b) + 1;
     }
+    // ACMP mati: di layar utama hanya track perkusi (Bypass) yang berbunyi; tombol mixer tidak diubah
+    bool liveAcmp = false;
+    bool drumTrack(int t) const { return strip(t)->cta.getSelectedId() == 1; }
+    bool acmpOff(int t) const { return !e.acmp && !drumTrack(t); }
+    void followAcmp() {
+        if (liveAcmp == e.acmp) return;
+        if (e.acmp) { liveChase(); return; }   // dinyalakan: not panjang langsung ikut berbunyi
+        liveAcmp = false;
+        const int64 at = e.clock.load() + lead();
+        for (auto& v : voices) if (!drumTrack(v.track) && (v.offAt < 0 || v.offAt > at)) { v.offAt = at; e.schedule(at, Engine::dueOff, v.track, v.key, 0.0f, v.id); }
+    }
     void liveTick() {
         if (!e.playing || isVisible()) {
             if (running) { running = false; liveSilence(); liveNext = -1; if (liveSec < 8 || liveSec > 15) liveSec = liveVar; }
             return;
         }
         const int64 now = e.clock.load(), target = now + lead();
-        if (!running) { running = true; liveEnter(liveSec, now); }
+        if (!running) { running = true; liveAcmp = e.acmp; liveEnter(liveSec, now); }
         if (liveWant >= 0 && e.clock.load() >= liveWhen) liveSwitch();
-        dropDone(); followChord();
+        dropDone(); followAcmp(); followChord();
         perBeat = samplesPerBeat(e.tempo);
         if (now - liveAt > (int64) e.sampleRate()) liveAt = now;
         for (int guard = 0; guard < 64 && liveAt < target; ++guard) {
