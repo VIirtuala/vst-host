@@ -500,7 +500,6 @@ public:
         std::fill(chBank, chBank + 10, 0); std::fill(trBank, trBank + 22, 0);
         for (auto& f : fx) f.own = false;
     }
-    void rewind() { const ScopedLock l(lock); step = 0; wait = 0; }
     void start() { const ScopedLock l(lock); fadeGain = 1.0f; fadeStep = 0.0f; step = 0; pos16 = 0; wait = 0; playing = true; }
     void stop()  { const ScopedLock l(lock); fadeGain = 1.0f; fadeStep = 0.0f; playing = false; for (auto& x : loop) x.on = false; pending = -1; release(); if (section == Intro || section == Ending || section == Fill) section = MainA; }
 
@@ -803,6 +802,7 @@ private:
     }
     void tick() {
         if (external) { release(); wait += rate * 15.0 / tempo; return; }
+        if (step < 16 && step % 4 == 0 && pending >= 0) { section = pending.exchange(-1); if (section == Intro || section == Ending) step = 0; }
         if (step == 16) {
             step = 0;
             const int next = pending.exchange(-1);
@@ -1741,7 +1741,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     void refreshInstruments() { for (auto* s : strips) fillInstruments(s->inst); for (auto* s : padStrips) fillInstruments(s->inst); }
     StringArray trackNames() const { StringArray a; for (auto* s : strips) a.add(s->name.getText()); return a; }
     // ---- pemutar layar utama ----
-    Ticker live; bool liveOn = false, running = false; int liveSec = 8, liveVar = 8, liveNext = -1, plusSec = -1; double livePos = 0; int64 liveAt = 0;
+    Ticker live; bool liveOn = false, running = false; int liveSec = 8, liveVar = 8, liveNext = -1, plusSec = -1, liveWant = -1; int64 liveWhen = 0; double livePos = 0; int64 liveAt = 0;
     struct Voice { int track, key; double end; CNote src; int64 offAt; int id; }; int voiceId = 0; std::vector<Voice> voices; int chordSeen = -1;
     bool hasNotes() const { for (int i = 0; i < numSec; ++i) if (!secs[i].notes.empty()) return true; return false; }
     // ---- PAD: sekali putar dari layar utama, mengikuti chord ----
@@ -1790,7 +1790,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         if (padNotes.empty()) padTick.stopTimer();
     }
     void liveEnable(bool on) {
-        liveSilence(); e.resetExpr(); running = false; liveNext = -1; liveOn = on; e.external = on;
+        liveSilence(); e.resetExpr(); running = false; liveNext = -1; liveWant = -1; liveOn = on; e.external = on;
         if (on) { for (int i = 0; i < tracks; ++i) setup(i); if (secs[liveVar].notes.empty()) liveVar = 8; liveSec = liveVar; live.startTimer(5); }
         else live.stopTimer();
     }
@@ -1801,13 +1801,21 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     }
     void liveSelect(int i) {
         if (i >= 8 && i < 16) liveVar = i;
-        if (running && i < numSec) {   // semua section langsung pindah saat diketuk
-            if (i == liveSec) { liveNext = -1; return; }
-            const double heard = jmax(0.0, livePos - (double) (liveAt - e.clock.load()) / samplesPerBeat(e.tempo));
+        if (running && i < numSec) {   // diterima sekarang, pindah tepat di ketukan berikutnya
+            if (i == liveSec) { liveNext = -1; liveWant = -1; return; }
+            const double spb = samplesPerBeat(e.tempo), heard = livePos - (double) (liveAt - e.clock.load()) / spb;
+            const double frac = heard - std::floor(heard);
+            liveWant = i; liveWhen = e.clock.load() + (frac < 0.12 ? 0 : (int64) ((1.0 - frac) * spb));   // telat sedikit = langsung
+            if (frac < 0.12) liveSwitch(); }
+        else if (running) liveNext = i; else liveSec = i;
+    }
+    void liveSwitch() {
+            const int i = liveWant; liveWant = -1;
+            double heard = jmax(0.0, livePos - (double) (liveAt - e.clock.load()) / samplesPerBeat(e.tempo));
+            if (std::abs(heard - std::round(heard)) < 0.12) heard = std::round(heard);   // pas di ketukan, drum ketukan itu ikut berbunyi
             liveSilence(); const bool fromStart = i < 8 || i >= 21;   // Intro / Ending mulai dari bar pertama
             livePos = (fromStart ? 0.0 : std::fmod(heard, secs[i].bars * barLen())) - nudgeBeat; liveAt = e.clock.load(); liveSec = i; liveNext = -1;
-            if (!fromStart) liveChase(); }
-        else if (running) liveNext = i; else liveSec = i;
+            if (!fromStart) liveChase();
     }
     // Bunyikan not panjang yang seharusnya sedang berbunyi di posisi ini, supaya tidak hening
     void liveChase() {
@@ -1888,6 +1896,7 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         }
         const int64 now = e.clock.load(), target = now + lead();
         if (!running) { running = true; liveEnter(liveSec, now); }
+        if (liveWant >= 0 && e.clock.load() >= liveWhen) liveSwitch();
         dropDone(); followChord();
         perBeat = samplesPerBeat(e.tempo);
         if (now - liveAt > (int64) e.sampleRate()) liveAt = now;
@@ -2705,7 +2714,7 @@ struct Canvas : Component, private Timer {
             const uint32 off = i < 8 ? 0xff7fd4ff : i < 16 ? 0xff7ee87e : i < 20 ? 0xffffd800 : i == 20 ? 0xffff8c00 : 0xffc4143c;
             const uint32 on  = i < 8 ? 0xffb8ecff : i < 16 ? 0xffb4ffb4 : i < 20 ? 0xffffff4d : i == 20 ? 0xffffab33 : 0xffff2d55;
             auto* b = partsB[i] = add(new LampButton(parts[i], Colour(off), Colour(on)), { 10 + i * 1888 / 25, 824, 73, 66 });
-            b->onClick = [this, s, i] { if (isLive()) maker->liveSelect(i); else if (s < 0) soon(); else { e.pending = -1; e.section = s; if (s == Intro || s == Ending) e.rewind(); } };
+            b->onClick = [this, s, i] { if (isLive()) maker->liveSelect(i); else if (s < 0) soon(); else if (e.playing) e.pending = s; else e.section = s; };
             if (s >= 0) secBtn[s] = b;
         }
         auto* editPic = btn("EDIT", { 1566, 177, 42, 18 }, [this] {   // ganti / hapus gambar preview
