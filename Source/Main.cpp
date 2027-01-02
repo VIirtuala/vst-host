@@ -500,6 +500,7 @@ public:
         std::fill(chBank, chBank + 10, 0); std::fill(trBank, trBank + 22, 0);
         for (auto& f : fx) f.own = false;
     }
+    void rewind() { const ScopedLock l(lock); step = 0; wait = 0; }
     void start() { const ScopedLock l(lock); fadeGain = 1.0f; fadeStep = 0.0f; step = 0; pos16 = 0; wait = 0; playing = true; }
     void stop()  { const ScopedLock l(lock); fadeGain = 1.0f; fadeStep = 0.0f; playing = false; for (auto& x : loop) x.on = false; pending = -1; release(); if (section == Intro || section == Ending || section == Fill) section = MainA; }
 
@@ -1804,8 +1805,18 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
             if (i == liveSec) { liveNext = -1; return; }
             const double heard = jmax(0.0, livePos - (double) (liveAt - e.clock.load()) / samplesPerBeat(e.tempo));
             liveSilence(); const bool fromStart = i < 8 || i >= 21;   // Intro / Ending mulai dari bar pertama
-            livePos = std::fmod(heard, fromStart ? barLen() : secs[i].bars * barLen()) - nudgeBeat; liveAt = e.clock.load(); liveSec = i; liveNext = -1; }
+            livePos = (fromStart ? 0.0 : std::fmod(heard, secs[i].bars * barLen())) - nudgeBeat; liveAt = e.clock.load(); liveSec = i; liveNext = -1;
+            if (!fromStart) liveChase(); }
         else if (running) liveNext = i; else liveSec = i;
+    }
+    // Bunyikan not panjang yang seharusnya sedang berbunyi di posisi ini, supaya tidak hening
+    void liveChase() {
+        for (auto& n : secs[liveSec].notes) {
+            if (isPerc(n.track) || !audible(n.track) || n.start > livePos || n.start + n.len <= livePos + 0.1) continue;
+            const auto m = faded(n, liveSec); const int k = liveKey(m);
+            if (m.vel <= 0) continue;
+            setup(m.track); e.cNote(m.track, k, m.vel / 127.0f); voices.push_back({ m.track, k, m.start + m.len, m, -1, ++voiceId });
+        }
     }
     void liveSilence() { plusSec = -1; for (auto& v : voices) e.cNote(v.track, v.key, 0); voices.clear(); for (int t = 0; t < tracks; ++t) { e.flush(t); e.ctrlReset(t); } }
     // track "Inherit Chord" mengikuti chord tangan kiri dan TRANS
@@ -2694,7 +2705,7 @@ struct Canvas : Component, private Timer {
             const uint32 off = i < 8 ? 0xff7fd4ff : i < 16 ? 0xff7ee87e : i < 20 ? 0xffffd800 : i == 20 ? 0xffff8c00 : 0xffc4143c;
             const uint32 on  = i < 8 ? 0xffb8ecff : i < 16 ? 0xffb4ffb4 : i < 20 ? 0xffffff4d : i == 20 ? 0xffffab33 : 0xffff2d55;
             auto* b = partsB[i] = add(new LampButton(parts[i], Colour(off), Colour(on)), { 10 + i * 1888 / 25, 824, 73, 66 });
-            b->onClick = [this, s, i] { if (isLive()) maker->liveSelect(i); else if (s < 0) soon(); else { e.pending = -1; e.section = s; } };
+            b->onClick = [this, s, i] { if (isLive()) maker->liveSelect(i); else if (s < 0) soon(); else { e.pending = -1; e.section = s; if (s == Intro || s == Ending) e.rewind(); } };
             if (s >= 0) secBtn[s] = b;
         }
         auto* editPic = btn("EDIT", { 1566, 177, 42, 18 }, [this] {   // ganti / hapus gambar preview
