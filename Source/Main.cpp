@@ -386,14 +386,14 @@ public:
     std::atomic<bool> trillBank { false }; int trillAmt = 0; double trillWait = 0; float hold[3][128] {}; bool trilling = false;
     void trillRun(int n) {
         const double step32 = rate * 60.0 / tempo / 8.0;   // tetap 1/32 mengikuti tempo style
-        bool any = false; for (int p : { 0, 2 }) for (float v : hold[p]) any = any || (v > 0 && on[p]);
+        bool any = false; for (int p : { 1, 2 }) for (float v : hold[p]) any = any || (v > 0 && on[p]);
         if (!trillBank || trillAmt < 8 || !any) { trillWait = step32; return; }   // wheel hanya menyalakan/mematikan
         if ((trillWait -= n) > 0) return;
         trillWait += step32;
         trilling = true;
-        for (int p : { 0, 2 }) for (int k = 0; k < 128; ++k) if (hold[p][k] > 0 && on[p]) {
-            part(p, p == 0 ? 3 : 4, MidiMessage::noteOff(1, k));
-            part(p, p == 0 ? 3 : 4, MidiMessage::noteOn(1, k, hold[p][k]));
+        for (int p : { 1, 2 }) for (int k = 0; k < 128; ++k) if (hold[p][k] > 0 && on[p]) {
+            part(p, p == 1 ? 0 : 4, MidiMessage::noteOff(1, k));
+            part(p, p == 1 ? 0 : 4, MidiMessage::noteOn(1, k, hold[p][k]));
         }
         trilling = false;
     }
@@ -726,6 +726,7 @@ private:
         } else if (m.isNoteOff()) {
             const int key = sent[k] >= 0 ? sent[k] : k;
             for (auto& b : vmidi) b.addEvent(MidiMessage::noteOff(1, key), 0);
+            for (auto& h : hold) h[key] = 0;
             off(0, key); off(3, key); off(4, key);
             down.reset(k);
             bool low = false, high = false;
@@ -741,7 +742,7 @@ private:
             for (int p = 0; p < 3; ++p) {
                 if (m.isController() && learning[p]) { exprCC[p] = m.getControllerNumber(); learning[p] = false; }
                 if (m.isController() && m.getControllerNumber() == exprCC[p]) exprVal[p] = m.getControllerValue(), moved[p] = moved[p] || m.getControllerValue() > 10, vmidi[p].addEvent(MidiMessage::controllerEvent(1, 11, m.getControllerValue()), 0);
-                else if (!(trillBank && p != 1 && m.isControllerOfType(1))) { auto c = m; c.setChannel(1); vmidi[p].addEvent(c, 0); }
+                else if (!(trillBank && p != 0 && m.isControllerOfType(1))) { auto c = m; c.setChannel(1); vmidi[p].addEvent(c, 0); }
             }
             if (m.isPitchWheel()) { bend[17] = m.getPitchWheelValue(); applyPitch(17, 0); }
             else if (m.isController() && m.getControllerNumber() == 1) { trillAmt = m.getControllerValue(); mod[17] = trillBank ? 0 : trillAmt; applyPitch(17, 0); }
@@ -1225,7 +1226,9 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
                 g.setColour(Colour(0xff2f8cff).withAlpha(0.18f)); g.fillRect((float) x0, 0.0f, (float) (x1 - x0), (float) getHeight());
                 const float top = (float) o.view.getViewPositionY() + 16.0f, low = top + (float) o.view.getHeight() - 48.0f;
                 const float ax = (float) ((st + a) * o.ppb), bx = (float) ((st + b) * o.ppb), ay = d == 0 ? low : top, by = d == 0 ? top : low;
-                g.setColour(Colour(0xffffe14a)); g.drawLine(ax, ay, bx, by, 2.0f); g.fillEllipse(ax - 4, ay - 4, 8, 8); g.fillEllipse(bx - 4, by - 4, 8, 8);
+                g.setColour(Colour(0xffffe14a)); Path curve; curve.startNewSubPath(ax, ay);
+                for (int k = 1; k <= 40; ++k) { const float u = k / 40.0f, v = std::sqrt(d == 0 ? u : 1.0f - u); curve.lineTo(ax + (bx - ax) * u, low + (top - low) * v); }
+                g.strokePath(curve, PathStrokeType(2.0f)); g.fillEllipse(ax - 4, ay - 4, 8, 8); g.fillEllipse(bx - 4, by - 4, 8, 8);
             }
             g.setColour(Colours::red); g.fillRect((int) ((o.secStart(o.cur) + o.pos) * o.ppb), 0, 2, getHeight());
         }
@@ -1247,10 +1250,16 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
             for (int s = 0; s < numAll; ++s) for (int i = 0; i < (int) o.secs[s].notes.size(); ++i)
                 if (o.secs[s].notes[i].sel && o.secs[s].notes[i].track == o.track) moving.push_back({ s, i, o.secs[s].notes[i] });
         }
+        int fadeEnd = 0;   // 0 = garis baru, 1 = titik awal, 2 = titik akhir, -1 = tidak ada
         void fadeDrag(int x) {
-            auto& c = o.sec(); const double len = c.bars * o.barLen();
-            const double a = jlimit(0.0, len, o.localBeat(from.x)), b = jlimit(0.0, len, o.localBeat(x));
-            (o.fadeMode == 1 ? c.in0 : c.out0) = jmin(a, b); (o.fadeMode == 1 ? c.in1 : c.out1) = jmax(a, b); repaint();
+            if (fadeEnd < 0) return;
+            auto& c = o.sec(); const double len = c.bars * o.barLen(), gap = 0.25;
+            double& a = o.fadeMode == 1 ? c.in0 : c.out0; double& b = o.fadeMode == 1 ? c.in1 : c.out1;
+            const double t = jlimit(0.0, len, o.localBeat(x)), f = jlimit(0.0, len, o.localBeat(from.x));
+            if (fadeEnd == 1) a = jmax(0.0, jmin(t, b - gap));
+            else if (fadeEnd == 2) b = jmin(len, jmax(t, a + gap));
+            else { a = jmin(f, t); b = jmax(f, t); }
+            repaint();
         }
         void mouseMove(const MouseEvent& ev) override {
             if (o.fadeMode != 0) { setMouseCursor(MouseCursor::CrosshairCursor); return; }
@@ -1265,7 +1274,13 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
             from = ev.getPosition(); drawing = -1; hit = -1; right = ev.mods.isPopupMenu(); shifted = false; moving.clear();
             if (o.cur < numSec) o.focus(o.secAt(from.x / o.ppb));   // klik = pindah ke section itu
             if (o.fadeMode != 0) {   // klik kanan = hapus fade section ini
-                if (right) { auto& c = o.sec(); c.in0 = c.in1 = c.out0 = c.out1 = 0; repaint(); }
+                if (right) { auto& c = o.sec(); c.in0 = c.in1 = c.out0 = c.out1 = 0; repaint(); return; }
+                const auto& c = o.sec(); const double a = o.fadeMode == 1 ? c.in0 : c.out0, b = o.fadeMode == 1 ? c.in1 : c.out1;
+                fadeEnd = 0;
+                if (b > a) {   // garis sudah ada: hanya titiknya yang bisa digeser
+                    const double da = std::abs(o.localBeat(from.x) - a) * o.ppb, db = std::abs(o.localBeat(from.x) - b) * o.ppb;
+                    fadeEnd = jmin(da, db) > 14.0 ? -1 : da <= db ? 1 : 2;
+                }
                 return;
             }
             auto& v = o.sec().notes;
@@ -1565,8 +1580,8 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     int fadeMode = 0; TextButton fadeB[2];
     float fadeAt(int i, double t) const {
         const auto& c = secs[i]; const double bl = barLen(); double g = 1.0;
-        if (c.in1 > c.in0 && t >= std::floor(c.in0 / bl) * bl - 0.001 && t < c.in1) g *= jlimit(0.0, 1.0, (t - c.in0) / (c.in1 - c.in0));
-        if (c.out1 > c.out0 && t > c.out0 && t < std::ceil(c.out1 / bl) * bl - 0.001) g *= 1.0 - jlimit(0.0, 1.0, (t - c.out0) / (c.out1 - c.out0));
+        if (c.in1 > c.in0 && t >= std::floor(c.in0 / bl) * bl - 0.001 && t < c.in1) g *= std::sqrt(jlimit(0.0, 1.0, (t - c.in0) / (c.in1 - c.in0)));
+        if (c.out1 > c.out0 && t > c.out0 && t < std::ceil(c.out1 / bl) * bl - 0.001) g *= std::sqrt(1.0 - jlimit(0.0, 1.0, (t - c.out0) / (c.out1 - c.out0)));
         return (float) g;
     }
     CNote faded(CNote n, int i) const { n.vel = roundToInt(n.vel * fadeAt(i, n.start)); return n; }
