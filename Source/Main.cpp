@@ -1042,9 +1042,10 @@ struct IconButton : TextButton {
 // Tombol STYLE ELEMENT: label di atas, lampu LED di bawah
 struct LampButton : TextButton {
     Colour lamp, lit;
+    int blink = 0;   // 0 = tidak berkedip, 1 = kedip menyala, 2 = kedip padam
     LampButton(const String& t, Colour off, Colour on) : TextButton(t), lamp(off), lit(on) {}
     void paintButton(Graphics& g, bool over, bool down) override {
-        const bool active = getToggleState() || down;
+        const bool active = blink == 1 || (blink == 0 && (getToggleState() || down));
         const float w = (float) getWidth(), h = (float) getHeight();
         g.setColour(Colours::white.withAlpha(over ? 1.0f : 0.85f)); g.setFont(FontOptions(14.0f, Font::bold));
         g.drawText(getButtonText(), 0, 0, getWidth(), 20, Justification::centred);
@@ -1052,7 +1053,7 @@ struct LampButton : TextButton {
         g.setGradientFill(ColourGradient(Colour(0xff4a5064), 0, box.getY(), Colour(0xff1a1d27), 0, box.getBottom(), false));
         g.fillRoundedRectangle(box, 5.0f);
         g.setColour(Colour(0xff0c0e14)); g.drawRoundedRectangle(box, 5.0f, 1.5f);
-        const Colour c = active ? lit : lamp.darker(0.2f);
+        const Colour c = active ? lit : lamp.darker(blink == 2 ? 0.9f : 0.2f);   // saat kedip, fase padam dibuat gelap
         const Rectangle<float> led(box.getX() + 15.0f, box.getY() + 6.0f, box.getWidth() - 30.0f, 4.0f);
         g.setColour(c.withAlpha(active ? 0.45f : 0.15f)); g.fillRoundedRectangle(led.expanded(2.0f), 4.0f);
         g.setColour(c); g.fillRoundedRectangle(led, 2.0f);
@@ -1830,6 +1831,14 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
             if (m.vel <= 0) continue;
             setup(m.track); e.cNote(m.track, k, m.vel / 127.0f); voices.push_back({ m.track, k, m.start + m.len, m, -1, ++voiceId });
         }
+    }
+    // section yang akan dituju (untuk lampu berkedip); -1 = tidak ada perpindahan
+    int liveTarget() const {
+        if (liveWant >= 0) return liveWant;   // baru ditekan, menunggu ketukan berikutnya
+        if (liveNext >= 0) return liveNext;
+        const int dest = secs[liveSec].dest;
+        const int t = dest >= 2 ? dest - 2 : dest == 1 ? liveVar : liveSec >= 21 ? -1 : liveSec >= 8 && liveSec < 16 ? liveSec : liveVar;
+        return t == liveSec ? -1 : t;
     }
     void liveSilence() { plusSec = -1; for (auto& v : voices) e.cNote(v.track, v.key, 0); voices.clear(); for (int t = 0; t < tracks; ++t) { e.flush(t); e.ctrlReset(t); } }
     // track "Inherit Chord" mengikuti chord tangan kiri dan TRANS
@@ -3637,6 +3646,16 @@ private:
             const int k = i == 0 ? Intro : i == 8 ? MainA : i == 9 ? MainB : i == 16 ? Fill : i == 21 ? Ending : -1;
             partsB[i]->setToggleState(isLive() ? i == maker->liveSec : k == e.section, dontSendNotification);
         }
+        int target = -1;   // tombol section tujuan
+        if (isLive()) target = maker->liveTarget();
+        else {
+            const int cur = e.section, want = e.pending;
+            const int t = want >= 0 ? want : cur == Intro || cur == Fill ? (int) MainA : -1;
+            if (t != cur) target = t == Intro ? 0 : t == MainA ? 8 : t == MainB ? 9 : t == Fill ? 16 : t == Ending ? 21 : -1;
+        }
+        const int phase = (Time::getMillisecondCounter() / 250) % 2 == 0 ? 1 : 2;
+        for (int i = 0; i < 25; ++i)
+            if (auto* lampB = dynamic_cast<LampButton*>(partsB[i])) lampB->blink = i == target ? phase : 0;
         const int v = e.section == MainB ? 1 : 0;
         if (v != shown) {
             shown = v;
