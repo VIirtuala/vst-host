@@ -2331,7 +2331,8 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
     void stopPlay() { stopTimer(); if (!playing) pos = 0; playing = false; recording.clear(); silence(); grid.repaint(); ruler.repaint(); }
     int tail = -1;   // section asal yang MIDI Plus-nya sedang dimainkan di section tujuan
     bool follows() const { return cur < numSec && secs[cur].midiPlus > 0 && secs[cur].dest > 0 && !tool[3].getToggleState(); }   // saat REC tetap di section ini
-    double playLen() { return follows() ? secs[cur].bars * barLen() : length(); }
+    double playLen() { return cur < numSec ? secs[cur].bars * barLen() : length(); }   // section: loop sepanjang bar-nya
+    bool isEnding() const { return cur >= 21 && cur < numSec; }
     void goTail() {   // pindah ke section tujuan tanpa memutus play
         const int from = cur, to = secs[from].dest >= 2 ? secs[from].dest - 2 : liveVar;
         clearSel(); grid.drawing = grid.hit = -1; grid.resizing = 0; grid.moving.clear(); recording.clear(); kb.allNotesOff(2);
@@ -2373,19 +2374,21 @@ struct StyleCreator : Component, private Timer, private MidiKeyboardState::Liste
         for (int guard = 0; guard < 64 && sched < target; ++guard) {
             const double to = cursor + (double) (target - sched) / perBeat;
             base = sched; baseBeat = cursor;
-            if (to < len) { advance(cursor, to); cursor = to; sched = target; }
+            if (isEnding()) { advance(cursor, jmin(to, len)); cursor = to; sched = target; }   // Ending: sekali saja
+            else if (to < len) { advance(cursor, to); cursor = to; sched = target; }
             else {   // loop: sisa waktu diteruskan, tidak dibuang
                 advance(cursor, len); sched = atBeat(len);
                 if (cur >= numSec) e.schedule(sched, Engine::dueReset, padBase + cur - numSec, 0, 0.0f);
                 else for (int t = 0; t < tracks; ++t) e.schedule(sched, Engine::dueReset, t, 0, 0.0f);
                 cursor = -nudgeBeat; looped = true; tail = -1;
-                if (follows()) { goTail(); looped = false; }
+                if (cur < numSec && secs[cur].midiPlus > 0) tail = cur;   // MIDI Plus berbunyi di atas bar 1 putaran berikutnya
                 len = playLen();
             }
         }
         double heard = cursor - (double) (sched - now) / perBeat;   // posisi yang sedang terdengar
         if (heard < 0.0) heard = looped ? heard + len : 0.0;
         pos = jlimit(0.0, len, heard);
+        if (isEnding() && heard >= len) { stopPlay(); pos = 0; }
         grid.repaint(); ruler.repaint();
     }
     void handleNoteOn(MidiKeyboardState*, int ch, int key, float vel) override {
